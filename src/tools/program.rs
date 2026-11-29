@@ -88,10 +88,17 @@ impl Program {
     /// images and model weights no package manager would, and an arbitrary
     /// `hood exec` command may too. Package-manager downloads are always
     /// inspected whole: they are what a supply-chain attack ships.
+    ///
+    /// The cap covers local models: a GGUF carries its chat template in its
+    /// header and can carry a payload past its last tensor, and the scan reads
+    /// only those two regions. At 1 GiB nearly every model passed unscanned
+    /// (a 1.7B Qwen3 at `Q4_K_M` is 1.36 GB); 32 GiB takes in quantized models up
+    /// to roughly 50B parameters. The body is still spilled to disk whole
+    /// before it is released.
     #[must_use]
     pub const fn scan_limit(&self) -> Option<u64> {
-        /// 1 GiB.
-        const FETCH_SCAN_LIMIT: u64 = 1 << 30;
+        /// 32 GiB.
+        const FETCH_SCAN_LIMIT: u64 = 32 << 30;
         match self {
             Self::Tool(Tool::Curl | Tool::Wget) | Self::Command(_) => Some(FETCH_SCAN_LIMIT),
             Self::Tool(_) => None,
@@ -341,7 +348,7 @@ mod tests {
     fn only_fetch_tools_stop_inspecting_large_downloads() {
         let exec = Program::command("/usr/bin/aria2c").unwrap();
         for program in [Program::Tool(Tool::Curl), Program::Tool(Tool::Wget), exec] {
-            assert_eq!(program.scan_limit(), Some(1 << 30), "{program:?}");
+            assert_eq!(program.scan_limit(), Some(32 << 30), "{program:?}");
         }
         for &tool in Tool::SHIMMABLE {
             if !matches!(tool, Tool::Curl | Tool::Wget) {

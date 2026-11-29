@@ -2,51 +2,49 @@
 
 All notable changes to hood. Versions follow [semantic versioning](https://semver.org/spec/v2.0.0.html).
 
-## 0.3.0-beta.1 (unreleased)
+## 0.3.0 (unreleased)
 
 ### Security
 
-- Treat responses encoded despite an identity request as uninspectable, so compressed payloads cannot pass as scanned.
-- Refuse HTTPS-to-HTTP redirects through the Go loopback bridge, where Go cannot see the downgrade itself.
-- Pin rules to the installed tree, so a checkout's own traits directory cannot supply detection rules.
+- Treat responses compressed despite an identity request as uninspectable, so encoded payloads cannot pass as scanned.
+- Refuse HTTPS-to-HTTP redirects through the Go loopback bridge, since Go cannot see the downgrade itself.
+- Load rules only from the installed tree, so a checkout's own traits directory cannot supply detection rules.
 - Strip credentials, queries and fragments from URLs in panels and logs, keeping presigned tokens out of CI.
 - Replace Unicode bidi overrides in panels, blocking Trojan Source-style display spoofing.
-- Breaking: tell Beamline nothing about downloads requested with credentials or cookies; they were looked up by SHA-256.
-- Never ask Beamline about a body under 20 bytes: it can be guessed from its hash, which unrelated servers share. It is analyzed locally.
+- Breaking: never tell Beamline about downloads requested with credentials or cookies, not even by SHA-256.
+- Analyze bodies under 20 bytes locally, since their hashes are guessable and shared by unrelated servers.
 
 ### Features
 
-- Rename isotope13 Enriched to Atomdrift Uplink; `hood enrich` still works as an alias.
-- Disable Uplink rules with ATOMDRIFT_UPLINK=0 while keeping the saved token.
+- Breaking: `hood login` replaces the uplink and feed subcommands, and signs in cleave and atomscan too.
+- Choose a rule feed per run with `--feed` or HOOD_FEED; the default picks the best your plan opens.
+- Breaking: rename ISOTOPE13_TOKEN to `HOOD_TOKEN` for supplying a sign-in token in CI.
+- Redraw verdict panels to fit the terminal, with the evidence and a `sha256.is` report link.
+- Explain a block with the threat-feed citations Beamline holds, even when local analysis made the call.
 - Leave lifecycle scripts alone when the user already chose, by flag or npm and yarn environment variables.
 - Breaking: forward downloads over 2 GB, such as ISOs, unscanned with a warning instead of blocking them.
-- Breaking: drop hood's own -v, --model-dir and `--enable-scripts` flags; use HOOD_VERBOSE=1 for verbose output.
+- Breaking: drop hood's -v, --model-dir and --enable-scripts flags; set `HOOD_VERBOSE=1` for verbose output.
 - Breaking: rename SCAN_NO_UPDATE to `HOOD_NO_UPDATE`, which now skips Bloom filter downloads too.
-- Breaking: remove the HOOD_MAX_SCAN_MB, HOOD_MAX_BODY_MB, HOOD_HOME, HOOD_NO_SCAN, HOOD_NO_BLOOM and Beamline cache TTL settings.
+- Breaking: remove the HOOD_MAX_SCAN_MB, HOOD_MAX_BODY_MB, HOOD_HOME, HOOD_NO_SCAN, HOOD_NO_BLOOM and cache TTL settings.
 
 ### Fixes
 
+- Answer blocked downloads with an empty 451, so hood's message never lands in a piped shell or saved file.
 - Insert `--ignore-scripts` before a double dash, so it reaches the package manager instead of the script.
 - Fetch models, rules and Bloom filters before the command starts, so pacman and others don't abandon silent transfers.
 - Reach origins addressed by IPv6 literals, including HTTPS tunnels whose clients send no SNI.
-- Give `hood exec -- curl` the CA flag on Windows, as the curl shim already gets.
 - Make Homebrew's curl trust hood through `HOMEBREW_CURLRC`, since brew discards the CA environment variables.
-- Keep Homebrew downloads alive while they are assessed, so brew no longer abandons one held over five seconds.
-- Let Homebrew's git through uninspected, with a notice: brew leaves no way to make it trust hood, so `brew update` and `brew tap` failed.
-- Give git hood's CA through `GIT_SSL_CAINFO`, so git dependencies and `hood exec -- git` no longer fail.
-- Scan locally when Beamline's only ground for suspicion is one threat feed's citation, instead of blocking; any server answering `OK` was blocked.
-- Forward bodies under 4 bytes, such as `OK` and `{}`, without assessing them; nothing that short can do harm.
+- Let Homebrew's git through uninspected with a notice, so `brew update` and brew tap stop failing.
+- Give git hood's CA through `GIT_SSL_CAINFO`, so git dependencies and hood exec no longer fail.
+- Scan locally when Beamline's only suspicion is one threat feed's citation, instead of blocking every `OK` response.
 
 ### Optimizations
 
 - Ask Beamline about a public package when it is requested, so its analysis overlaps the download.
 - Start local analysis beside a Beamline lookup still unanswered after 250 ms, instead of after it times out.
-- Load the analyzer during a download Beamline cannot know, instead of after it.
-- Remember local passes by SHA-256 and URL until the rules, models or build change, so repeat downloads skip the analyzer.
-- Cache Beamline's package analyses for 30 days, as its verdicts by SHA-256 already were.
+- Remember local passes by SHA-256 and URL until the rules, models or build change, skipping repeat analysis.
 - Stop asking Beamline once its quota is spent, until the reset time it gave, across runs.
 - Queue Beamline requests past eight in flight; the fifth parallel download used to fall to local analysis.
-- Exit without waiting for an analyzer still loading in the background.
 
 ## 0.2.0 (2026-10-23)
 

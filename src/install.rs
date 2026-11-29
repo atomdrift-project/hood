@@ -32,6 +32,9 @@ use crate::tools::{Tool, resolve_binary_in_path};
 const MARK_BEGIN: &str = "# >>> hood shim (added by `hood install`) >>>";
 const MARK_END: &str = "# <<< hood shim <<<";
 
+/// The PowerShell guard the profiles dot-source; see POWERSHELL.md.
+const POWERSHELL_GUARD: &str = include_str!("powershell-guard.ps1");
+
 /// Resolve the directory where hood installs its busybox-style symlinks.
 /// `~/.hood/bin`.
 ///
@@ -52,6 +55,8 @@ pub(crate) struct Layout {
     pub(crate) documents: PathBuf,
     /// Directory the busybox-style shims live in.
     pub(crate) shim_dir: PathBuf,
+    /// The PowerShell guard the profiles dot-source.
+    pub(crate) guard: PathBuf,
 }
 
 impl Layout {
@@ -62,10 +67,12 @@ impl Layout {
         let home = home.into();
         let documents = home.join("Documents");
         let shim_dir = home.join(".hood").join("bin");
+        let guard = home.join(".hood").join("powershell-guard.ps1");
         Self {
             home,
             documents,
             shim_dir,
+            guard,
         }
     }
 }
@@ -138,6 +145,8 @@ pub(crate) struct InstallReport {
     pub(crate) touched_files: Vec<PathBuf>,
     /// Shell rc files hood left alone, and why.
     pub(crate) untouched_files: Vec<(PathBuf, &'static str)>,
+    /// The PowerShell guard, when a PowerShell profile loads it.
+    pub(crate) guard: Option<PathBuf>,
 }
 
 /// Install hood shims using an explicit [`Layout`], hood binary path, and
@@ -184,10 +193,14 @@ pub(crate) fn install_at(
         // Absent and implausible for this OS: not a candidate; leave it unlisted.
     }
 
-    for rc in shell_configs(layout) {
-        match write_shell_block(&rc, &layout.shim_dir)
-            .with_context(|| format!("update {}", rc.display()))?
-        {
+    let configs = shell_configs(layout);
+    if configs.iter().any(|rc| is_powershell(rc)) {
+        write_guard(&layout.guard, hood_bin)
+            .with_context(|| format!("write {}", layout.guard.display()))?;
+        report.guard = Some(layout.guard.clone());
+    }
+    for rc in configs {
+        match write_shell_block(&rc, layout).with_context(|| format!("update {}", rc.display()))? {
             Outcome::Written | Outcome::Unchanged => report.touched_files.push(rc),
             Outcome::Skipped(why) => report.untouched_files.push((rc, why)),
         }
@@ -211,6 +224,9 @@ fn print_install_report(layout: &Layout, hood_bin: &Path, report: &InstallReport
     }
     if !report.skipped.is_empty() {
         eprintln!("  skipped (not on PATH): {}", report.skipped.join(", "));
+    }
+    if let Some(guard) = &report.guard {
+        eprintln!("  PowerShell guard: {}", guard.display());
     }
     print_untouched(&report.untouched_files);
     if report.touched_files.is_empty() {
@@ -304,6 +320,12 @@ pub(crate) struct UninstallReport {
 /// Filesystem errors when reading the shim directory or rewriting rc files.
 pub(crate) fn uninstall_at(layout: &Layout) -> Result<UninstallReport> {
     let mut report = UninstallReport::default();
+    // Before the directories below, which are removed only when empty.
+    match fs::remove_file(&layout.guard) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e).with_context(|| format!("remove {}", layout.guard.display())),
+    }
     if layout.shim_dir.is_dir() {
         for entry in fs::read_dir(&layout.shim_dir)
             .with_context(|| format!("read {}", layout.shim_dir.display()))?
@@ -325,9 +347,10 @@ pub(crate) fn uninstall_at(layout: &Layout) -> Result<UninstallReport> {
             }
         }
         drop(fs::remove_dir(&layout.shim_dir));
-        if let Some(parent) = layout.shim_dir.parent() {
-            drop(fs::remove_dir(parent));
-        }
+    }
+    // `.hood`, once nothing of hood's or the user's is left in it.
+    if let Some(parent) = layout.shim_dir.parent() {
+        drop(fs::remove_dir(parent));
     }
     for rc in shell_configs(layout) {
         match remove_shell_block(&rc).context("strip shim block")? {
@@ -551,8 +574,38 @@ fn edit_shell_config(rc_file: &Path, render: impl FnOnce(String) -> String) -> R
     Ok(Outcome::Written)
 }
 
+/// Whether `rc_file` is a PowerShell profile.
+fn is_powershell(rc_file: &Path) -> bool {
+    rc_file
+        .extension()
+        .and_then(OsStr::to_str)
+        .is_some_and(|e| e.eq_ignore_ascii_case("ps1"))
+}
+
+/// Write the PowerShell guard, naming the hood binary it asks for verdicts.
+fn write_guard(guard: &Path, hood_bin: &Path) -> Result<()> {
+    let hood = powershell_quote(&plain_path(hood_bin));
+    let script = format!("$global:HoodGuardExe = {hood}\n{POWERSHELL_GUARD}");
+    if let Some(parent) = guard.parent() {
+        fs::create_dir_all(parent).with_context(|| format!("create {}", parent.display()))?;
+    }
+    atomic_write(guard, script.as_bytes())
+}
+
+/// `path` without Windows' `\\?\` verbatim prefix, which `canonicalize` adds
+/// and PowerShell's call operator need not understand. A verbatim UNC path
+/// (`\\?\UNC\…`) keeps it: dropping only the prefix would not name the share.
+fn plain_path(path: &Path) -> String {
+    let path = path.to_string_lossy();
+    match path.strip_prefix(r"\\?\") {
+        Some(rest) if !rest.starts_with(r"UNC\") => rest.to_owned(),
+        _ => path.into_owned(),
+    }
+}
+
 /// Add (or replace) the hood-marked block in `rc_file`. Idempotent.
-fn write_shell_block(rc_file: &Path, shim_dir: &Path) -> Result<Outcome> {
+fn write_shell_block(rc_file: &Path, layout: &Layout) -> Result<Outcome> {
+    let shim_dir = &layout.shim_dir;
     let extension = rc_file.extension().and_then(|e| e.to_str()).unwrap_or("");
     let block = if extension.eq_ignore_ascii_case("fish") {
         // `--path` sets this session's `$PATH` only: the default would store
@@ -561,9 +614,12 @@ fn write_shell_block(rc_file: &Path, shim_dir: &Path) -> Result<Outcome> {
         format!(
             "{MARK_BEGIN}\nif type -q fish_add_path\n    fish_add_path --path --prepend --move {dir}\nelse\n    set -gx PATH {dir} $PATH\nend\n{MARK_END}\n",
         )
-    } else if extension.eq_ignore_ascii_case("ps1") {
+    } else if is_powershell(rc_file) {
         let dir = powershell_quote(&shim_dir.to_string_lossy());
-        format!("{MARK_BEGIN}\n$env:Path = {dir} + ';' + $env:Path\n{MARK_END}\n")
+        let guard = powershell_quote(&layout.guard.to_string_lossy());
+        format!(
+            "{MARK_BEGIN}\n$env:Path = {dir} + ';' + $env:Path\nif (Test-Path -LiteralPath {guard}) {{ . {guard} }}\n{MARK_END}\n"
+        )
     } else {
         // Single-quote the literal dir (so spaces, `$`, `"` stay literal) and
         // concatenate the still-expanding "$PATH".
@@ -729,16 +785,64 @@ mod tests {
             .path()
             .join("PowerShell")
             .join("Microsoft.PowerShell_profile.ps1");
-        write_shell_block(&profile, Path::new("C:\\Users\\x\\.hood\\bin")).unwrap();
+        let mut layout = Layout::at_home(tmp.path());
+        layout.shim_dir = PathBuf::from("C:\\Users\\x\\.hood\\bin");
+        layout.guard = PathBuf::from("C:\\Users\\x\\.hood\\powershell-guard.ps1");
+        write_shell_block(&profile, &layout).unwrap();
         let body = fs::read_to_string(&profile).unwrap();
         assert!(body.contains("$env:Path = 'C:\\Users\\x\\.hood\\bin' + ';' + $env:Path"));
+        // A missing guard leaves the profile working rather than erroring.
+        assert!(body.contains(
+            "if (Test-Path -LiteralPath 'C:\\Users\\x\\.hood\\powershell-guard.ps1') { . 'C:\\Users\\x\\.hood\\powershell-guard.ps1' }"
+        ));
         assert!(body.starts_with(MARK_BEGIN));
         assert!(!body.contains("export PATH"));
         // Idempotent: a second write replaces rather than appends.
-        write_shell_block(&profile, Path::new("C:\\Users\\x\\.hood\\bin")).unwrap();
+        write_shell_block(&profile, &layout).unwrap();
         assert_eq!(fs::read_to_string(&profile).unwrap(), body);
         assert_eq!(remove_shell_block(&profile).unwrap(), Outcome::Written);
         assert_eq!(fs::read_to_string(&profile).unwrap(), "");
+    }
+
+    #[test]
+    fn write_guard_names_the_hood_binary_first() {
+        let tmp = tempfile::tempdir().unwrap();
+        let guard = tmp.path().join(".hood").join("powershell-guard.ps1");
+        write_guard(&guard, Path::new(r"\\?\C:\Program Files\o'hood\hood.exe")).unwrap();
+        let script = fs::read_to_string(&guard).unwrap();
+        assert!(
+            script.starts_with("$global:HoodGuardExe = 'C:\\Program Files\\o''hood\\hood.exe'\n"),
+            "{script}"
+        );
+        assert!(script.ends_with(POWERSHELL_GUARD));
+    }
+
+    #[test]
+    fn plain_path_drops_only_a_drive_verbatim_prefix() {
+        assert_eq!(
+            plain_path(Path::new(r"\\?\C:\x\hood.exe")),
+            r"C:\x\hood.exe"
+        );
+        assert_eq!(
+            plain_path(Path::new(r"\\?\UNC\srv\share\hood.exe")),
+            r"\\?\UNC\srv\share\hood.exe"
+        );
+        assert_eq!(plain_path(Path::new("/usr/bin/hood")), "/usr/bin/hood");
+    }
+
+    #[test]
+    fn uninstall_removes_the_guard() {
+        let tmp = tempfile::tempdir().unwrap();
+        let layout = Layout::at_home(tmp.path());
+        write_guard(&layout.guard, Path::new("/opt/hood")).unwrap();
+        uninstall_at(&layout).unwrap();
+        assert!(!layout.guard.exists());
+        assert!(
+            !tmp.path().join(".hood").exists(),
+            "an empty .hood goes too"
+        );
+        // Nothing left: still fine.
+        uninstall_at(&layout).unwrap();
     }
 
     #[test]
@@ -776,7 +880,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let profile = dir.path().join("profile.ps1");
         fs::write(&profile, "Set-Alias ll ls\r\n").unwrap();
-        write_shell_block(&profile, Path::new("C:\\hood")).unwrap();
+        write_shell_block(&profile, &Layout::at_home("C:\\hood")).unwrap();
         let written = fs::read_to_string(&profile).unwrap();
         assert!(written.starts_with("Set-Alias ll ls\r\n"));
         assert_eq!(
@@ -796,7 +900,7 @@ mod tests {
         let bytes = [0xff, 0xfe, b'#', 0, b'\n', 0];
         fs::write(&utf16, bytes).unwrap();
         assert!(matches!(
-            write_shell_block(&utf16, Path::new("C:\\hood")).unwrap(),
+            write_shell_block(&utf16, &Layout::at_home("C:\\hood")).unwrap(),
             Outcome::Skipped(_)
         ));
         assert_eq!(fs::read(&utf16).unwrap(), bytes);
@@ -805,7 +909,7 @@ mod tests {
         let text = format!("{MARK_BEGIN}\nalias x=y\n");
         fs::write(&unpaired, &text).unwrap();
         for outcome in [
-            write_shell_block(&unpaired, Path::new("/hood")).unwrap(),
+            write_shell_block(&unpaired, &Layout::at_home("/hood")).unwrap(),
             remove_shell_block(&unpaired).unwrap(),
         ] {
             assert!(matches!(outcome, Outcome::Skipped(_)), "{outcome:?}");
@@ -832,13 +936,15 @@ mod tests {
         let rc = dir.path().join(".zshrc");
         fs::write(&rc, "echo hi\n").unwrap();
         let shim = dir.path().join("hood-bin");
+        let mut layout = Layout::at_home(dir.path());
+        layout.shim_dir.clone_from(&shim);
 
-        write_shell_block(&rc, &shim).unwrap();
+        write_shell_block(&rc, &layout).unwrap();
         let after_add = fs::read_to_string(&rc).unwrap();
         assert!(after_add.contains(MARK_BEGIN));
         assert!(after_add.contains(shim.to_str().unwrap()));
 
-        write_shell_block(&rc, &shim).unwrap();
+        write_shell_block(&rc, &layout).unwrap();
         let after_replace = fs::read_to_string(&rc).unwrap();
         assert_eq!(
             after_replace.matches(MARK_BEGIN).count(),

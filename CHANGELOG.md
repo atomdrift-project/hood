@@ -8,6 +8,7 @@ All notable changes to hood. Versions follow [semantic versioning](https://semve
 
 - State each verdict in one plain sentence, without bullet separators or the opaque level tag.
 - Make the report link a clickable, underlined hyperlink in terminals that support OSC 8.
+- Guard PowerShell on Windows: `hood install` has your profiles check a pasted launch command and every `Invoke-Expression` script with the new `hood check`. See POWERSHELL.md for its gaps.
 
 ### Fixes
 

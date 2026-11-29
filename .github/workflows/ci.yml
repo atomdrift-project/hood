@@ -73,7 +73,8 @@ jobs:
       - name: Install Rust
         run: rustup toolchain install stable --profile minimal --component clippy
       - run: rustup run stable cargo clippy --locked --all-targets -- -D warnings
-      - run: rustup run stable cargo test --locked --lib --bins
+      # The PowerShell guard runs in Windows PowerShell; see POWERSHELL.md.
+      - run: rustup run stable cargo test --locked --lib --bins --test powershell_guard
 
   # End-to-end command integrations on Windows: the same hermetic harness as the
   # other platforms, scoped to the tools the runner ships. It exercises the

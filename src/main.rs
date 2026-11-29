@@ -2,18 +2,21 @@
 //! scans every downloaded payload before it reaches the tool.
 
 use std::ffi::OsString;
-use std::io::Write;
+use std::io::{Read, Write};
 use std::sync::Arc;
 
 use anyhow::{Context, Result};
-use clap::{CommandFactory, FromArgMatches, Parser, Subcommand};
+use clap::{CommandFactory, FromArgMatches, Parser, Subcommand, ValueEnum};
 use hood::go_bridge::GoBridge;
 use hood::proxy::{Config, Proxy};
-use hood::scanner::{AtomScanner, ScanPolicy, ScanStats};
+use hood::scanner::{
+    Anticipated, AtomScanner, Disclosure, ScanPolicy, ScanRequest, ScanStats, Scanner, Verdict,
+};
 use hood::tools::{
     Dispatch, PreparedChildEnv, Program, Tool, dispatch, prepare_child_env, resolve_real_binary,
     run_tool,
 };
+use sha2::{Digest, Sha256};
 
 /// Local analysis parses a ~125 MB rule cache and builds large automata before
 /// it judges a download, which musl's allocator in particular makes slow. hood
@@ -88,11 +91,45 @@ enum Command {
     Login,
     /// Show hood's version and which rules it checks downloads with.
     Version,
+    /// Judge a script read from stdin before it runs: exit 0 to run it, 77
+    /// when blocked. hood's PowerShell guard calls this; see POWERSHELL.md.
+    Check {
+        /// Where the script came from, which names it in the verdict.
+        #[arg(long, value_enum, default_value_t = ScriptOrigin::Command)]
+        origin: ScriptOrigin,
+    },
+}
+
+/// Where a script judged by `hood check` came from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+enum ScriptOrigin {
+    /// The command line a shell was started with, as a Run-dialog paste.
+    Command,
+    /// Text handed to `Invoke-Expression`, as a downloaded second stage.
+    Expression,
+}
+
+impl ScriptOrigin {
+    /// The name the verdict shows; the extension tells cleave it is PowerShell.
+    const fn name(self) -> &'static str {
+        match self {
+            Self::Command => "powershell-command.ps1",
+            Self::Expression => "invoke-expression.ps1",
+        }
+    }
 }
 
 /// `sysexits.h`'s internal software error: hood itself failed, as opposed to
 /// the tool it ran, whose own exit code is passed through.
 const EX_SOFTWARE: u8 = 70;
+
+/// `sysexits.h`'s permission denied: `hood check` blocked the script. Distinct
+/// from [`EX_SOFTWARE`], so a caller can tell a verdict from a failure.
+const EX_BLOCKED: u8 = 77;
+
+/// The most of a script `hood check` reads. A longer one gets hood's
+/// over-limit verdict, as an oversized download does.
+const SCRIPT_LIMIT: u64 = 16 << 20;
 
 fn main() {
     let code = hood_main();
@@ -212,6 +249,7 @@ async fn run(command: Command, verbose: bool) -> Result<i32> {
             println!("{report}");
             return Ok(0);
         }
+        Action::Check { origin } => return check_script(origin).await,
     };
     let shim_dir = hood::install::shim_dir().ok();
     let invocation = format_invocation(&program, &initial_args);
@@ -341,6 +379,55 @@ async fn setup_proxy(
         env.set_go_bridge(go_bridge.child_env(handle.addr, &go_bridge_token));
     }
     Ok(ProxySetup { handle, env, stats })
+}
+
+/// Judge the script on stdin and return `hood check`'s exit status.
+///
+/// Beamline is told nothing, not even a digest: a pasted command or an
+/// `Invoke-Expression` string can hold anything, secrets included. The Bloom
+/// gate and the verdict cache still apply, so a known-bad script is caught by
+/// its digest and a repeated clean one costs no analysis.
+async fn check_script(origin: ScriptOrigin) -> Result<i32> {
+    let body = tokio::task::spawn_blocking(|| {
+        let mut body = Vec::new();
+        std::io::stdin()
+            .lock()
+            .take(SCRIPT_LIMIT + 1)
+            .read_to_end(&mut body)
+            .map(|_| body)
+    })
+    .await
+    .context("read script task")?
+    .context("read script from stdin")?;
+    if body.trim_ascii().is_empty() {
+        return Ok(0);
+    }
+    let name = origin.name();
+    let scanner = tokio::task::spawn_blocking(|| {
+        hood::scanner::prepare();
+        AtomScanner::new(resolve_policy(), String::new(), None)
+    })
+    .await
+    .context("build scanner task")?;
+    let verdict = if body.len() as u64 > SCRIPT_LIMIT {
+        scanner.scan_limit(name, SCRIPT_LIMIT, None)
+    } else {
+        let sha256 = Sha256::digest(&body).into();
+        scanner
+            .scan(ScanRequest {
+                url: name.to_owned(),
+                disclosure: Disclosure::Nothing,
+                early: Anticipated::default(),
+                body: body.into(),
+                sha256,
+            })
+            .await
+    };
+    tracing::debug!(origin = name, ?verdict, "script checked");
+    Ok(match verdict {
+        Verdict::Allow => 0,
+        Verdict::Block(_) => i32::from(EX_BLOCKED),
+    })
 }
 
 /// Build a single-line shell command that reproduces what the user typed.
@@ -507,6 +594,9 @@ enum Action {
     Uninstall,
     Login,
     Version,
+    Check {
+        origin: ScriptOrigin,
+    },
 }
 
 impl TryFrom<Command> for Action {
@@ -541,6 +631,7 @@ impl TryFrom<Command> for Action {
             Command::Uninstall => Ok(Self::Uninstall),
             Command::Login => Ok(Self::Login),
             Command::Version => Ok(Self::Version),
+            Command::Check { origin } => Ok(Self::Check { origin }),
         }
     }
 }

@@ -73,15 +73,21 @@ const MAX_SLOWDOWN: u32 = 2;
 /// Hood's fixed cost is about 9 ms, most of it loading its own binary; for a
 /// command that finishes in a few milliseconds a ratio would measure process
 /// startup rather than interception.
+#[cfg(not(windows))]
 const TIMING_FLOOR: Duration = Duration::from_millis(20);
+
+/// Windows launches processes far more slowly: `hood --version` alone takes
+/// 30-36 ms and `go version` 45-90 ms, so hood's fixed cost is about 40 ms.
+#[cfg(windows)]
+const TIMING_FLOOR: Duration = Duration::from_millis(100);
 
 /// The most a local scan may slow a command down, plus analyzer start-up.
 const LOCAL_SLOWDOWN: u32 = 10;
 
 /// Fixed time allowed for the analyzer's start-up in each hood process that
 /// scans locally. Loading the ONNX models takes about 80 ms; warming cleave's
-/// rule engine (`prefetch_cleave_resources`) and the first scan take 2-4 s on
-/// an M-series Mac with a development traits checkout.
+/// rule engine and the first scan take 2-4 s on an M-series Mac with a
+/// development traits checkout.
 const LOCAL_SCAN_ALLOWANCE: Duration = Duration::from_secs(8);
 
 /// Timed attempts before an overhead failure is reported. Each attempt
@@ -423,8 +429,17 @@ impl TestOrigin {
     /// rule, and on Linux and macOS a connection to `0.0.0.0:port` lands on
     /// the local listener, so hood forwards to the same fixture. FreeBSD
     /// refuses it ("Network is unreachable").
+    #[cfg(not(windows))]
     fn go_url(&self) -> String {
         format!("http://0.0.0.0:{}", self.addr.port())
+    }
+
+    /// On Windows hood always bridges Go (see `go_bridge`): `go` talks only
+    /// to hood's loopback bridge and hood dials the origin itself, so plain
+    /// loopback works, while Windows refuses a connection to `0.0.0.0`.
+    #[cfg(windows)]
+    fn go_url(&self) -> String {
+        self.url()
     }
 
     fn add_route(&self, path: impl Into<String>, content_type: &str, body: Vec<u8>) {

@@ -181,23 +181,47 @@ fn write_framed<W: Write>(
 /// Terminal cells a rendered line takes: its characters once escape
 /// sequences are dropped, with the one emoji panels use, `⚡`, two cells.
 fn visible_width(line: &str) -> usize {
-    let mut width = 0;
-    let mut chars = line.chars();
+    without_escapes(line)
+        .chars()
+        .map(|ch| if ch == '⚡' { 2 } else { 1 })
+        .sum()
+}
+
+/// `text` without the escape sequences panels write: colors, `ESC [ … m`,
+/// and hyperlinks, `ESC ] … ESC \`.
+fn without_escapes(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars();
     while let Some(ch) = chars.next() {
-        match ch {
-            '\x1b' => {
-                // A color sequence, `ESC [ … m`: skip through its final byte.
+        if ch != '\x1b' {
+            out.push(ch);
+            continue;
+        }
+        match chars.next() {
+            // CSI: through its final letter.
+            Some('[') => {
                 for ch in chars.by_ref() {
                     if ch.is_ascii_alphabetic() {
                         break;
                     }
                 }
             }
-            '⚡' => width += 2,
-            _ => width += 1,
+            // OSC: through its terminator, BEL or `ESC \`.
+            Some(']') => {
+                while let Some(ch) = chars.next() {
+                    if ch == '\x07' {
+                        break;
+                    }
+                    if ch == '\x1b' {
+                        chars.next();
+                        break;
+                    }
+                }
+            }
+            _ => {}
         }
     }
-    width
+    out
 }
 
 /// Emit the compact successful-scan record requested by verbose mode: with
@@ -311,7 +335,7 @@ impl Origin {
             Self::LocalFilters => "local filters",
             Self::LocalAnalysis => "local analysis",
             Self::CloudAnalysis => "cloud analysis",
-            Self::OneThreatFeed => "1 threat feed",
+            Self::OneThreatFeed => "one threat feed",
             Self::ThreatFeeds => "threat feeds",
         }
     }
@@ -474,7 +498,7 @@ impl Panel<'_> {
         !self.invocation.contains("://")
     }
 
-    /// How sure the headline is, `60% confident [L25]`: the level local
+    /// How sure the headline is, `60% confidence`: the level local
     /// analysis placed the bytes at, read as the confidence prism and atomscan
     /// show for it. 60% and up is hostile at hood's L25, 30% to 60%
     /// suspicious. The raw model score is left to the log line: it means
@@ -488,7 +512,7 @@ impl Panel<'_> {
             return None;
         };
         let percent = scan::engine::level_confidence(level)?;
-        Some(format!("{percent}% confident [{level}]"))
+        Some(format!("{percent}% confidence"))
     }
 }
 
@@ -503,16 +527,21 @@ fn write_pretty<W: Write>(w: &mut W, p: &Panel<'_>, c: Palette) -> io::Result<He
         Classification::Suspicious => c.suspicious,
         _ => c.text,
     };
-    let origins: Vec<&str> = p.origins().into_iter().map(Origin::name).collect();
-    write!(
-        w,
-        "  {} {} {}",
-        fg_bold(color, p.verdict()),
-        fg(c.chrome, "·"),
-        fg(c.dim, &origins.join(", ")),
-    )?;
+    // One sentence: `Likely malware (91% confidence), found by local
+    // analysis and threat feeds`.
+    write!(w, "  {}", fg_bold(color, p.verdict()))?;
     if let Some(confidence) = p.confidence() {
-        write!(w, " {} {}", fg(c.chrome, "·"), fg(color, &confidence))?;
+        write!(w, " {}", fg(color, &format!("({confidence})")))?;
+    }
+    let origins: Vec<&str> = p.origins().into_iter().map(Origin::name).collect();
+    let origins = match origins.as_slice() {
+        [] => String::new(),
+        [only] => (*only).to_owned(),
+        [first, second] => format!("{first} and {second}"),
+        [rest @ .., last] => format!("{}, and {last}", rest.join(", ")),
+    };
+    if !origins.is_empty() {
+        write!(w, "{}", fg(c.dim, &format!(", found by {origins}")))?;
     }
     writeln!(w)?;
     if p.shows_url() {
@@ -552,23 +581,42 @@ fn write_pretty<W: Write>(w: &mut W, p: &Panel<'_>, c: Palette) -> io::Result<He
 
     writeln!(w)?;
     match p.report() {
-        Some(report) => writeln!(w, "  {} {}", fg(c.dim, "Details:"), fg(c.accent, &report))?,
+        // On a line of its own, without its scheme, so it fits 80 columns
+        // whole; underlined, so it still reads as a link. An OSC 8
+        // hyperlink keeps it clickable where terminals support one;
+        // elsewhere the text alone shows. `fg`'s reset ends the underline.
+        Some(report) => {
+            let shown = report.strip_prefix("https://").unwrap_or(&report);
+            writeln!(w, "  {}", fg(c.dim, "Full report:"))?;
+            writeln!(
+                w,
+                "  \x1b]8;;{report}\x1b\\\x1b[4m{}\x1b]8;;\x1b\\",
+                fg(c.accent, shown)
+            )?;
+        }
         None => writeln!(w, "  {} {}", fg(c.dim, "SHA-256:"), fg(c.text, p.sha256))?,
     }
     match (p.disposition, p.classification) {
-        (Disposition::Forwarded, _) => write_allowed(w, c, p.policy)?,
+        (Disposition::Forwarded, _) => {
+            writeln!(w)?;
+            write_allowed(w, c, p.policy)?;
+        }
         // The lowest level that lets this through: =2 for suspicious, and
         // only =3 for hostile.
         (Disposition::Blocked, Classification::Suspicious) => {
+            writeln!(w)?;
             write_command_hint(w, c, "To download anyway:", "HOOD_BYPASS=2", p.invocation)?;
         }
-        (Disposition::Blocked, Classification::Hostile) => write_command_hint(
-            w,
-            c,
-            "To download anyway (not recommended):",
-            "HOOD_BYPASS=3",
-            p.invocation,
-        )?,
+        (Disposition::Blocked, Classification::Hostile) => {
+            writeln!(w)?;
+            write_command_hint(
+                w,
+                c,
+                "To download anyway (not recommended):",
+                "HOOD_BYPASS=3",
+                p.invocation,
+            )?;
+        }
         _ => {}
     }
     Ok(Heading {
@@ -1066,7 +1114,7 @@ mod tests {
         let heading = pretty(&mut body, c).unwrap();
         let mut out = Vec::new();
         write_framed(&mut out, c, heading, &body, columns).unwrap();
-        strip_ansi(&String::from_utf8(out).unwrap())
+        without_escapes(&String::from_utf8(out).unwrap())
     }
 
     fn pretty(p: &Panel<'_>) -> String {
@@ -1108,7 +1156,7 @@ mod tests {
         let s = pretty(&p);
         assert!(s.contains("── Atomdrift Hood · BLOCKED ──"), "{s}");
         assert!(
-            s.contains("  Likely malware · local analysis · 70% confident [L10]\n"),
+            s.contains("  Likely malware (70% confidence), found by local analysis\n"),
             "{s}"
         );
         // The command names what was fetched; the redirect target is noise.
@@ -1159,7 +1207,7 @@ mod tests {
         };
         let s = pretty(&p);
         assert!(
-            s.contains("  Known malware · local filters, cloud analysis\n"),
+            s.contains("  Known malware, found by local filters and cloud analysis\n"),
             "{s}"
         );
         assert_eq!(s.matches("125.41.227.76").count(), 1, "{s}");
@@ -1168,7 +1216,7 @@ mod tests {
             "{s}"
         );
         assert!(
-            s.contains(&format!("  Details: https://sha256.is/{SHA}\n")),
+            s.contains(&format!("  Full report:\n  sha256.is/{SHA}\n\n")),
             "{s}"
         );
         assert!(
@@ -1211,10 +1259,13 @@ mod tests {
         };
         let s = pretty(&p);
         assert!(
-            s.contains(&format!("  Details: https://sha256.is/{SHA}\n")),
+            s.contains(&format!("  Full report:\n  sha256.is/{SHA}\n\n")),
             "{s}"
         );
-        assert!(s.contains("  Known malware · local filters\n"), "{s}");
+        assert!(
+            s.contains("  Known malware, found by local filters\n"),
+            "{s}"
+        );
         assert!(s.contains("HOOD_BYPASS=3 npm install evil"), "{s}");
         assert!(s.contains("  https://example.com/foo.sh\n"), "{s}");
         assert!(!s.contains('⚡'), "{s}");
@@ -1238,11 +1289,14 @@ mod tests {
             )
         };
         let s = pretty(&p);
-        assert!(s.contains("  Known malware · cloud analysis\n"), "{s}");
-        assert!(!s.contains("% confident"), "{s}");
+        assert!(
+            s.contains("  Known malware, found by cloud analysis\n"),
+            "{s}"
+        );
+        assert!(!s.contains("% confidence"), "{s}");
         assert!(s.contains("  ⚡  steals credentials\n"), "{s}");
         assert!(
-            s.contains(&format!("  Details: https://sha256.is/{SHA}\n")),
+            s.contains(&format!("  Full report:\n  sha256.is/{SHA}\n\n")),
             "{s}"
         );
         assert!(s.contains("  ●●● reads ~/.ssh\n"), "{s}");
@@ -1274,7 +1328,9 @@ mod tests {
         };
         let s = pretty(&p);
         assert!(
-            s.contains("  Likely malware · local analysis, threat feeds · 70% confident [L10]\n"),
+            s.contains(
+                "  Likely malware (70% confidence), found by local analysis and threat feeds\n"
+            ),
             "{s}"
         );
         // A reason that only counts feeds repeats the headline.
@@ -1283,7 +1339,7 @@ mod tests {
             "{s}"
         );
         assert!(
-            s.contains(&format!("  Details: https://sha256.is/{SHA}\n")),
+            s.contains(&format!("  Full report:\n  sha256.is/{SHA}\n\n")),
             "{s}"
         );
         // Local analysis decided, so its traits are the evidence.
@@ -1316,10 +1372,13 @@ mod tests {
             )
         };
         let s = pretty(&p);
-        assert!(s.contains("  Known malware · threat feeds\n"), "{s}");
+        assert!(
+            s.contains("  Known malware, found by threat feeds\n"),
+            "{s}"
+        );
         assert!(!s.contains('⚡') && !s.contains('●'), "{s}");
         assert!(
-            s.contains(&format!("  Details: https://sha256.is/{SHA}\n")),
+            s.contains(&format!("  Full report:\n  sha256.is/{SHA}\n\n")),
             "{s}"
         );
     }
@@ -1334,7 +1393,7 @@ mod tests {
             "Runs bash",
         )];
         for (sighting, origin) in [
-            (Sighting::Lone, "1 threat feed"),
+            (Sighting::Lone, "one threat feed"),
             (Sighting::Corroborated, "threat feeds"),
         ] {
             let p = Panel {
@@ -1349,12 +1408,12 @@ mod tests {
             let s = pretty(&p);
             assert!(
                 s.contains(&format!(
-                    "  Likely malware · local analysis, {origin} · 70% confident [L10]\n"
+                    "  Likely malware (70% confidence), found by local analysis and {origin}\n"
                 )),
                 "{s}"
             );
             assert!(
-                s.contains(&format!("  Details: https://sha256.is/{SHA}\n")),
+                s.contains(&format!("  Full report:\n  sha256.is/{SHA}\n\n")),
                 "{s}"
             );
         }
@@ -1388,7 +1447,7 @@ mod tests {
             !raw.contains("\u{1b}[31m") && !raw.contains('\u{202e}'),
             "{raw:?}"
         );
-        let s = strip_ansi(&raw);
+        let s = without_escapes(&raw);
         let reason_lines: Vec<&str> = s
             .lines()
             .skip_while(|l| !l.contains('⚡'))
@@ -1504,22 +1563,22 @@ mod tests {
     /// is what tells a suspicious verdict from a hostile one; with no level
     /// there is nothing to show, and the raw score stays out of the panel.
     #[test]
-    fn headline_names_the_confidence_and_level() {
+    fn headline_names_the_confidence() {
         for (classification, level, expected) in [
             (
                 Classification::Suspicious,
                 Level::At(500),
-                "  Possible malware · local analysis · 40% confident [L500]\n",
+                "  Possible malware (40% confidence), found by local analysis\n",
             ),
             (
                 Classification::Hostile,
                 Level::At(0),
-                "  Likely malware · local analysis · 99% confident [L0]\n",
+                "  Likely malware (99% confidence), found by local analysis\n",
             ),
             (
                 Classification::Hostile,
                 Level::Manual,
-                "  Likely malware · local analysis\n",
+                "  Likely malware, found by local analysis\n",
             ),
         ] {
             let p = Panel {
@@ -1605,7 +1664,7 @@ mod tests {
                 color: c.hostile,
             })
         };
-        let link = format!("  Details: {REPORT_URL}{}", "a".repeat(64));
+        let link = format!("  {REPORT_URL}{}", "a".repeat(64));
         let long = |w: &mut Vec<u8>, c: Palette| {
             writeln!(w, "  {}", fg(c.accent, &link[2..]))?;
             Ok(Heading {
@@ -1640,6 +1699,7 @@ mod tests {
         assert_eq!(visible_width(&fg(Rgb(1, 2, 3), "abc")), 3);
         assert_eq!(visible_width("  ⚡  reason"), 2 + 2 + 2 + 6);
         assert_eq!(visible_width("●●● x"), 5);
+        assert_eq!(visible_width("\x1b]8;;https://x/y\x1b\\y\x1b]8;;\x1b\\"), 1);
     }
 
     #[test]
@@ -1690,25 +1750,6 @@ mod tests {
         let s = framed(200, |w, c| write_scan_error_pretty(w, &p, c));
         assert!(s.contains("FORWARDED"));
         assert!(s.contains("  Allowed by HOOD_BYPASS=1\n"), "{s}");
-    }
-
-    fn strip_ansi(s: &str) -> String {
-        // Drop CSI sequences: ESC '[' params 'm'. Simple state machine.
-        let mut out = String::with_capacity(s.len());
-        let mut chars = s.chars().peekable();
-        while let Some(c) = chars.next() {
-            if c == '\x1b' && chars.peek() == Some(&'[') {
-                chars.next();
-                for c in chars.by_ref() {
-                    if c.is_ascii_alphabetic() {
-                        break;
-                    }
-                }
-                continue;
-            }
-            out.push(c);
-        }
-        out
     }
 
     #[test]

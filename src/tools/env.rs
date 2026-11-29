@@ -436,7 +436,9 @@ mod tests {
     }
 
     /// The user's own config loads first, so hood's settings outrank it. A
-    /// relative value names no file.
+    /// relative value names no file. Homebrew runs only on Unix, where
+    /// `/home/u/...` is absolute; on Windows it lacks a drive and is not.
+    #[cfg(unix)]
     #[test]
     fn brew_curlrc_loads_the_users_absolute_config_first() {
         let ca = Path::new("/t/hood.pem");

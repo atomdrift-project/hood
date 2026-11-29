@@ -711,6 +711,16 @@ impl ToolHarness {
                 .run_hood(tool, &format!("{label}-{attempt}"), &prepare, models)
                 .await?;
             let failed = !run.output.status.success();
+            if !failed {
+                eprintln!("{tool} {label} attempt {attempt}: hood {elapsed:?}, budget {budget:?}");
+                if elapsed > budget {
+                    // Show what the slow run spent its time on.
+                    eprintln!(
+                        "{tool} {label} attempt {attempt} hood stderr:\n{}",
+                        run.output.stderr
+                    );
+                }
+            }
             if first.is_none() {
                 first = Some(run);
             }
@@ -718,7 +728,6 @@ impl ToolHarness {
                 break;
             }
             fastest = fastest.min(elapsed);
-            eprintln!("{tool} {label} attempt {attempt}: hood {elapsed:?}, budget {budget:?}");
             if fastest <= budget {
                 break;
             }

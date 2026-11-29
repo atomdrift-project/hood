@@ -3,6 +3,13 @@
 # they run in a second pass as an unprivileged user.
 . "$(dirname "$0")/common.sh"
 
+# The image is pinned by digest, but -Syu would upgrade it to whatever Arch
+# ships today: OpenSSL 4.1 (2026-10-24) broke paru's locked openssl-sys. Install
+# from the Arch Linux Archive snapshot of the image's build date instead; move
+# this date with the image tag in ci.yml.
+# shellcheck disable=SC2016 # $repo and $arch are pacman's, not the shell's
+echo 'Server = https://archive.archlinux.org/repos/2026/10/18/$repo/os/$arch' \
+	>/etc/pacman.d/mirrorlist
 pacman -Syu --noconfirm --needed base-devel git rustup cmake clang curl sudo
 useradd --create-home builder
 echo 'builder ALL=(ALL) NOPASSWD: ALL' >/etc/sudoers.d/builder

@@ -1,10 +1,3 @@
-# ARMv6 has no compiler_builtins versions of the `__sync_*` helpers that
-# libstdc++'s atomics call (e.g. `__sync_fetch_and_add_4`); libgcc implements
-# them with the Linux kernel helpers, and Rust's static musl link omits it.
-# Not on armv7, where libgcc's copies would collide with compiler_builtins.
-[target.arm-unknown-linux-musleabihf]
-rustflags = ["-C", "link-arg=-lgcc"]
-
 # unrar-ng-sys compiles C++ with `cpp_link_stdlib(None)`, relying on another
 # crate to link the C++ runtime; on illumos none does, so `operator delete`
 # and `__cxa_*` go unresolved. Applies to the cross build and to the native

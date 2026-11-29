@@ -4,15 +4,11 @@
 [![CI](https://github.com/atomdrift-project/hood/actions/workflows/ci.yml/badge.svg)](https://github.com/atomdrift-project/hood/actions/workflows/ci.yml)
 [![License: Apache-2.0](https://img.shields.io/github/license/atomdrift-project/hood)](LICENSE)
 
-Atomdrift Hood is a supply-chain firewall. It checks the code your tools download and blocks suspicious files before your package manager can install them or your shell can run them. You keep using the same commands on your laptop and in CI.
-
-Hood can detect malware even when nobody has reported the file. It uses [Atomdrift Scan](https://github.com/atomdrift-project/scan) to inspect scripts, unpack archives, and reverse-engineer binaries on your machine. A standalone executable or private tarball needs no package name or known hash to be checked for malicious behavior.
-
-Hood covers more package managers than any other local supply-chain firewall we’ve found, from npm and Cargo to Linux’s dnf and FreeBSD’s pkg. Its [32 supported commands](#protected-commands) also include `curl` and `wget`.
-
-Wrapping those fetch tools lets Hood block a malicious installer fetched by a local AI agent or an implant downloaded after a break-in. If a fake verification prompt tells you to paste `curl … | sh`, Hood checks the script before the shell receives it. This ClickFix protection covers Linux, macOS, and FreeBSD.
+Atomdrift Hood is a supply-chain firewall unlike any other: it catches malware nobody has reported yet. Before your package manager installs a download or your shell runs it, [Atomdrift Scan](https://github.com/atomdrift-project/scan) inspects the scripts, unpacks the archives, and reverse-engineers the binaries, right on your machine.
 
 <p align="center"><img src="media/hood.jpg" alt="Handle chemicals under a fume hood" width="392"></p>
+
+Hood guards [32 commands](#protected-commands), from npm and Cargo to dnf, FreeBSD's pkg, `curl`, and `wget`. It stops the installer a rogue AI agent fetches, and the `curl … | sh` a fake ClickFix prompt tells you to paste on Linux, macOS, or FreeBSD. Your commands stay the same, on your laptop and in CI.
 
 ## Install
 
@@ -21,13 +17,9 @@ curl -fsSL https://install.atomdrift.org/hood.sh | sh
 hood install
 ```
 
-Restart your shell to activate the wrappers. Each wrapped command gets its own proxy and trusted certificate. Run `hood uninstall` to remove the wrappers.
+Restart your shell and every protected command runs through Hood; `hood uninstall` removes it.
 
-In a Rust checkout, fetch dependencies with local analysis and print each download’s verdict.
-
-```sh
-HOOD_VERBOSE=1 hood --local cargo fetch
-```
+To build from source with Rust 1.97 or later, run `make install` (`gmake` on FreeBSD) in a checkout, then `hood install`. On Windows, run `cargo build --release`, then `.\target\release\hood.exe install` in PowerShell.
 
 ## Protected commands
 
@@ -41,25 +33,12 @@ HOOD_VERBOSE=1 hood --local cargo fetch
 | Python | `pip`, `pip3`, `pipx`, `uv`, `uvx`, `poetry`, `pdm` |
 | Go, Rust, and Zig | `go`, `cargo`, `zig` |
 
-Hood wraps fetch operations such as `pkg install`. Commands such as `npm test` and `cargo build` run as usual. For npm, pnpm, Yarn, and Bun installs, Hood disables lifecycle scripts unless you explicitly configure them.
+Only fetches are inspected; `npm test` and `cargo build` run untouched. npm, pnpm, Yarn, and Bun installs skip lifecycle scripts unless you have opted in.
 
-In CI, run `hood npm ci` with your existing registry and lockfile. For other tools that honor HTTP proxy and certificate settings, use `hood exec -- <command>`.
+In CI, prefix the command: `hood npm ci`. Any other tool that honors proxy and CA settings works through `hood exec -- <command>`.
 
 ## How Hood decides
 
-Hood checks local filters and can query a cloud service by public package identifier or content hash. If neither yields a verdict, Hood scans the bytes locally. By default, suspicious verdicts, hostile verdicts, and scan errors all block the download.
+Hood checks local filters, then can ask Atomdrift OpenHash about a public package or a content hash. Whatever remains undecided is scanned on your machine. Suspicious and hostile verdicts block, and so do scan errors.
 
-File contents stay on your machine. Hood checks authenticated downloads locally and sends no telemetry. Set `HOOD_LOCAL=1` to skip cloud lookups for all wrapped commands. Rule updates still run.
-
-## Build from source
-
-Requires Rust 1.97 or later. On FreeBSD, use `gmake`.
-
-```sh
-git clone https://github.com/atomdrift-project/hood.git
-cd hood
-make install
-hood install
-```
-
-On Windows, run `cargo build --release` from the checkout, then `.\target\release\hood.exe install` in PowerShell. Restart PowerShell to activate the wrappers.
+File contents never leave your machine, authenticated downloads are judged locally, and Hood sends no telemetry; `HOOD_LOCAL=1` skips OpenHash entirely. Each wrapped command gets its own proxy and a certificate only it trusts, so your system trust store is never touched.

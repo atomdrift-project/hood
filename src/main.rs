@@ -15,6 +15,24 @@ use hood::tools::{
     run_tool,
 };
 
+/// Local analysis parses a ~125 MB rule cache and builds large automata before
+/// it judges a download, which musl's allocator in particular makes slow. hood
+/// uses the allocator scan and cleave are tuned around wherever Cargo.toml
+/// selects it.
+#[cfg(all(
+    unix,
+    not(any(
+        target_os = "freebsd",
+        target_os = "dragonfly",
+        target_os = "netbsd",
+        target_os = "openbsd",
+        target_os = "illumos",
+        target_os = "solaris",
+    ))
+))]
+#[global_allocator]
+static GLOBAL: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
+
 #[derive(Parser, Debug)]
 #[command(name = "hood")]
 #[command(version)]

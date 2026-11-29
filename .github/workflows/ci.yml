@@ -140,7 +140,9 @@ jobs:
           ZIG_SHA256: ${{ matrix.zig-sha256 }}
         run: |
           npm install --global pnpm@11.21.0 @microsoft/rush@5.178.1 bun@1.3.14 yarn@1.22.22
-          pipx install pdm==2.26.9
+          # `locked` pins pdm's own dependencies to the versions it was released
+          # with; unpinned, hishel 2 breaks it (no `SyncSqliteStorage`).
+          pipx install 'pdm[locked]==2.26.9'
           pipx install uv==0.12.3
           pipx install poetry==2.5.1
           curl -fsSLo "$RUNNER_TEMP/zig.tar.xz" "https://ziglang.org/download/0.17.0/$ZIG.tar.xz"
@@ -179,6 +181,8 @@ jobs:
       fail-fast: false
       matrix:
         include:
+          # tests/distro/arch.sh installs from the archive snapshot of this
+          # image's date; move them together.
           - distro: arch
             image: archlinux:base-devel-20261018.0.612668@sha256:3cbf69d2d5958d6a294f3722c5668e6187c4df8e00fa27f72352f0bf83e495e1
             require-tools: pacman,makepkg,yay,paru

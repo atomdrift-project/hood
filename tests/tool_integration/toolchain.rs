@@ -29,7 +29,7 @@ async fn go_binary() -> Result<Option<PathBuf>> {
     };
     let binary = PathBuf::from(String::from_utf8(output.stdout)?.trim())
         .join("bin")
-        .join("go");
+        .join(format!("go{}", std::env::consts::EXE_SUFFIX));
     if output.status.success() && binary.is_file() {
         Ok(Some(binary))
     } else {

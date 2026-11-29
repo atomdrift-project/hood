@@ -2,7 +2,25 @@
 
 All notable changes to hood. Versions follow [semantic versioning](https://semver.org/spec/v2.0.0.html).
 
-## 0.3.0 (unreleased)
+## 0.3.1 (unreleased)
+
+### Features
+
+- State each verdict in one plain sentence, without bullet separators or the opaque level tag.
+- Make the report link a clickable, underlined hyperlink in terminals that support OSC 8.
+
+### Fixes
+
+- Print the report link on its own line without its scheme, so an 80-column terminal stops wrapping it.
+- Use jemalloc, the allocator the scanner is tuned for, instead of the system's; local scans start faster, most of all on musl systems such as Alpine.
+
+### Platforms
+
+- Breaking: drop the 32-bit ARM builds (ARMv6 and ARMv7 musl); the string extractor now requires a 64-bit target.
+
+## 0.3.0 (2026-11-29)
+
+Hood is a supply-chain firewall unlike any other: it judges what a download does, not whether someone already reported it. No account needed; 0.3.0 never mentions your authenticated downloads to anyone, and decides faster.
 
 ### Security
 
@@ -16,7 +34,7 @@ All notable changes to hood. Versions follow [semantic versioning](https://semve
 
 ### Features
 
-- Breaking: `hood login` replaces the uplink and feed subcommands, and signs in cleave and atomscan too.
+- Breaking: optional `hood login` replaces the uplink and feed subcommands, unlocking fresher rule feeds.
 - Choose a rule feed per run with `--feed` or HOOD_FEED; the default picks the best your plan opens.
 - Breaking: rename ISOTOPE13_TOKEN to `HOOD_TOKEN` for supplying a sign-in token in CI.
 - Redraw verdict panels to fit the terminal, with the evidence and a `sha256.is` report link.

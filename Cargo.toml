@@ -100,6 +100,13 @@ url = "2"
 # `_exit` in `main` and `kill` in `tools`. Already in the graph via tokio.
 libc = "0.2"
 
+# The allocator the analysis stack is tuned around; a library cannot install
+# it, so each binary declares its own (see `main.rs`). Already in the graph via
+# scan. Skipped where the libc allocator is already jemalloc or comparable, as
+# scan does.
+[target.'cfg(all(unix, not(any(target_os = "freebsd", target_os = "dragonfly", target_os = "netbsd", target_os = "openbsd", target_os = "illumos", target_os = "solaris"))))'.dependencies]
+tikv-jemallocator = "0.7"
+
 [dev-dependencies]
 # Builds the bloom bundles the gate tests load; the same crate scan reads them with.
 burton = { git = "https://github.com/atomdrift-project/burton.git" }

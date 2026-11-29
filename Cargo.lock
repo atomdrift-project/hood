@@ -2473,6 +2473,7 @@ dependencies = [
  "tar",
  "tempfile",
  "terminal_size",
+ "tikv-jemallocator",
  "time",
  "tokio",
  "tokio-rustls",

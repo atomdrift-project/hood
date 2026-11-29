@@ -974,9 +974,9 @@ pub fn prepare() {
 /// let the checkout being installed supply its own rules.
 fn install_traits() {
     let explicit = std::env::var_os("CLEAVE_TRAITS_DIR").is_some_and(|dir| !dir.is_empty());
-    let installed = cleave::traits_repo::installed_dir(cleave::feed::current());
+    // Rules an older hood installed count: cleave repacks them offline.
     if !explicit
-        && !installed.is_dir()
+        && !cleave::traits_repo::has_installed(cleave::feed::current())
         && let Err(error) = scan::traits_repo::update(false, false)
     {
         tracing::warn!(error = %format!("{error:#}"), "rules install failed before the command started");
@@ -1054,11 +1054,13 @@ pub fn resolve_feed() -> cleave::feed::Feed {
     cleave::feed::current()
 }
 
-/// Keep a paid feed only if its tree is on disk; a check never runs on no rules.
+/// Keep a paid feed only if its rules are on disk, in either layout (an older
+/// hood's tree is repacked offline on first use); a check never runs on no
+/// rules.
 fn installed_or_open_source() {
     let feed = cleave::feed::current();
-    let installed = cleave::traits_repo::installed_dir(feed);
-    if feed.needs_token() && cleave::rule_update::installed(&installed).is_none() {
+    if feed.needs_token() && !cleave::traits_repo::has_installed(feed) {
+        let installed = cleave::traits_repo::installed_dir(feed);
         tracing::warn!(dir = %installed.display(), "no {feed} rules installed; checking with open-source rules");
         cleave::feed::select(cleave::feed::Feed::Oss, false);
     }

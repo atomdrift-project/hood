@@ -91,6 +91,11 @@ enum Command {
     Login,
     /// Show hood's version and which rules it checks downloads with.
     Version,
+    /// Install, list and inspect the rules hood checks downloads with.
+    Rules {
+        #[command(subcommand)]
+        action: RulesAction,
+    },
     /// Judge a script read from stdin before it runs: exit 0 to run it, 77
     /// when blocked. hood's PowerShell guard calls this; see POWERSHELL.md.
     Check {
@@ -98,6 +103,18 @@ enum Command {
         #[arg(long, value_enum, default_value_t = ScriptOrigin::Command)]
         origin: ScriptOrigin,
     },
+}
+
+/// `hood rules` actions. Rules are every source a check reads: cleave's traits,
+/// the classifier models and the known-file filters.
+#[derive(Subcommand, Debug, Clone, Copy, PartialEq, Eq)]
+enum RulesAction {
+    /// Bring every rule source up to date now.
+    Update,
+    /// List the rules installed on this computer; `*` marks the traits in use.
+    List,
+    /// Show which rules hood checks downloads with (as `hood version`).
+    Version,
 }
 
 /// Where a script judged by `hood check` came from.
@@ -247,6 +264,15 @@ async fn run(command: Command, verbose: bool) -> Result<i32> {
             })
             .await?;
             println!("{report}");
+            return Ok(0);
+        }
+        Action::UpdateRules => {
+            // Blocking downloads: off the async runtime.
+            return Ok(tokio::task::spawn_blocking(update_rules).await?);
+        }
+        Action::ListRules => {
+            hood::scanner::select_rules();
+            println!("{}", scan::rules::list().trim_end());
             return Ok(0);
         }
         Action::Check { origin } => return check_script(origin).await,
@@ -594,6 +620,8 @@ enum Action {
     Uninstall,
     Login,
     Version,
+    UpdateRules,
+    ListRules,
     Check {
         origin: ScriptOrigin,
     },
@@ -630,10 +658,41 @@ impl TryFrom<Command> for Action {
             Command::Install { force } => Ok(Self::Install { force }),
             Command::Uninstall => Ok(Self::Uninstall),
             Command::Login => Ok(Self::Login),
-            Command::Version => Ok(Self::Version),
+            Command::Version
+            | Command::Rules {
+                action: RulesAction::Version,
+            } => Ok(Self::Version),
+            Command::Rules {
+                action: RulesAction::Update,
+            } => Ok(Self::UpdateRules),
+            Command::Rules {
+                action: RulesAction::List,
+            } => Ok(Self::ListRules),
             Command::Check { origin } => Ok(Self::Check { origin }),
         }
     }
+}
+
+/// `hood rules update`: bring every rule source up to date, as `atomscan rules
+/// update` does. Traits and models failing is an error; the filters only let
+/// a check skip work, so their failure is a warning.
+fn update_rules() -> i32 {
+    hood::scanner::resolve_feed();
+    let mut code = 0;
+    for (source, error) in
+        scan::rules::refresh(&scan::rules::Source::ALL, None, false, false).failures()
+    {
+        if source.optional() {
+            eprintln!(
+                "hood: {} update failed (non-fatal): {error:#}",
+                source.name()
+            );
+        } else {
+            eprintln!("hood: updating {} failed: {error:#}", source.name());
+            code = i32::from(EX_SOFTWARE);
+        }
+    }
+    code
 }
 
 /// Every tool hood runs, comma-separated, for help and errors.
@@ -723,6 +782,21 @@ mod tests {
     #[test]
     fn cli_definition_is_valid() {
         Cli::command().debug_assert();
+    }
+
+    #[test]
+    fn rules_actions_parse_ahead_of_tools() {
+        for (word, want) in [
+            ("update", RulesAction::Update),
+            ("list", RulesAction::List),
+            ("version", RulesAction::Version),
+        ] {
+            let cli = Cli::try_parse_from(["hood", "rules", word]).unwrap();
+            assert!(
+                matches!(cli.command, Command::Rules { action } if action == want),
+                "{word}"
+            );
+        }
     }
 
     #[test]

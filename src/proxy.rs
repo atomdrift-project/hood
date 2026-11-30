@@ -867,7 +867,7 @@ impl Proxy {
             return build_response(parts.status, parts.headers, full_body(Bytes::new()), None);
         }
 
-        let disk_cap = self.inner.config.max_scan_bytes;
+        let disk_cap = spill_cap(self.inner.config.max_scan_bytes);
 
         // The request asked for `identity`. A server that encodes anyway would
         // have hood inspect compressed bytes while a decoding client runs what
@@ -881,16 +881,12 @@ impl Proxy {
             .into_response(parts.status, parts.headers);
         }
 
-        // A declared oversized download is never buffered.
+        // A declared oversized download is never buffered whole. Only its
+        // head is, in case it is a model whose header can be judged alone.
         if let Some(len) = content_length(&parts.headers).filter(|&len| len > disk_cap) {
-            let verdict = self
-                .inner
-                .scanner
-                .scan_limit(&scan_url, disk_cap, Some(len));
-            return uninspected(verdict, &scan_url, parts.status, || {
-                Ok(passthrough_body(body))
-            })?
-            .into_response(parts.status, parts.headers);
+            return self
+                .gate_on_model_header(body, &scan_url, len, disk_cap, parts)
+                .await;
         }
 
         // An error page is not the package its URL names.
@@ -902,6 +898,61 @@ impl Proxy {
         let provenance = (disclosure, early);
         self.hold_until_assessed(body, scan_url, provenance, keepalive, parts)
             .await
+    }
+
+    /// Answer a download too large to inspect whole. A GGUF model keeps what
+    /// can harm in its header (a chat template rendered into every turn,
+    /// metadata no runtime reads), so the first [`MODEL_HEAD_BYTES`] are held
+    /// and scanned as a header-only model first; anything else, and the rest
+    /// of a model, is forwarded unscanned as before.
+    async fn gate_on_model_header(
+        &self,
+        mut body: Incoming,
+        scan_url: &str,
+        len: u64,
+        limit: u64,
+        parts: hyper::http::response::Parts,
+    ) -> Result<Response<ProxyBody>> {
+        let mut head = Vec::new();
+        let mut overflow = Bytes::new();
+        while head.len() < MODEL_HEAD_BYTES {
+            let Some(mut chunk) = next_data(&mut body).await? else {
+                break;
+            };
+            let room = MODEL_HEAD_BYTES - head.len();
+            if chunk.len() > room {
+                overflow = chunk.split_off(room);
+            }
+            head.extend_from_slice(&chunk);
+        }
+        let head = Bytes::from(head);
+        let verdict = if head.starts_with(b"GGUF") {
+            let sha256 = Sha256::digest(&head).into();
+            // A prefix is not the file: nothing about it is worth a lookup.
+            let request = ScanRequest {
+                url: scan_url.to_owned(),
+                disclosure: Disclosure::Nothing,
+                early: Anticipated::default(),
+                body: head.clone(),
+                sha256,
+            };
+            match self.inner.scanner.scan(request).await {
+                Verdict::Allow => self.inner.scanner.scan_limit(scan_url, limit, Some(len)),
+                block @ Verdict::Block(_) => block,
+            }
+        } else {
+            self.inner.scanner.scan_limit(scan_url, limit, Some(len))
+        };
+        uninspected(verdict, scan_url, parts.status, || {
+            let body =
+                futures_util::stream::iter([Ok(Frame::data(head)), Ok(Frame::data(overflow))])
+                    .chain(TryStreamExt::map_err(
+                        BodyStream::new(body),
+                        std::io::Error::other,
+                    ));
+            Ok(BodyExt::boxed(StreamBody::new(body)))
+        })?
+        .into_response(parts.status, parts.headers)
     }
 
     /// Buffer and assess a response body, then answer with it or a block.
@@ -918,7 +969,7 @@ impl Proxy {
         parts: hyper::http::response::Parts,
     ) -> Result<Response<ProxyBody>> {
         let ram_cap = self.inner.config.max_body_bytes;
-        let disk_cap = self.inner.config.max_scan_bytes;
+        let disk_cap = spill_cap(self.inner.config.max_scan_bytes);
         let size_hint = content_length(&parts.headers);
         let status = parts.status;
         let head = keepalive.then(|| Arc::new(Mutex::new(Vec::new())));
@@ -1439,6 +1490,54 @@ fn temp_suffix(url: &str) -> String {
     }
 }
 
+/// Bytes of an oversized download held to judge a GGUF model by its header:
+/// the header cleave reads, at most 64 MiB even with a large vocabulary.
+const MODEL_HEAD_BYTES: usize = 64 << 20;
+
+/// Free space a spill always leaves on the temp volume.
+const SPILL_RESERVE: u64 = 1 << 30;
+
+/// The most a download may spill: the configured cap, but never more than the
+/// temp volume can hold with [`SPILL_RESERVE`] to spare. A model larger than the
+/// free space then takes the over-limit path (forwarded unscanned, with a
+/// warning) instead of failing mid-write, which would block it as a scan error
+/// and leave the disk full.
+fn spill_cap(configured: u64) -> u64 {
+    free_space(&std::env::temp_dir()).map_or(configured, |free| {
+        configured.min(free.saturating_sub(SPILL_RESERVE))
+    })
+}
+
+/// Bytes available to this user on the volume holding `dir`.
+#[cfg(unix)]
+fn free_space(dir: &std::path::Path) -> Option<u64> {
+    use std::os::unix::ffi::OsStrExt as _;
+    let path = std::ffi::CString::new(dir.as_os_str().as_bytes()).ok()?;
+    let mut stat = std::mem::MaybeUninit::<libc::statvfs>::uninit();
+    // SAFETY: `path` is a NUL-terminated string that outlives the call, and
+    // `stat` points to writable memory for one `statvfs`, which the call
+    // fills when it returns 0; it is read only then.
+    #[allow(unsafe_code)]
+    let stat = unsafe {
+        if libc::statvfs(path.as_ptr(), stat.as_mut_ptr()) != 0 {
+            return None;
+        }
+        stat.assume_init()
+    };
+    #[allow(
+        clippy::useless_conversion,
+        reason = "statvfs field widths differ by platform; u64 on some already"
+    )]
+    let (blocks, block_size) = (u64::from(stat.f_bavail), u64::from(stat.f_frsize));
+    blocks.checked_mul(block_size)
+}
+
+/// Free space is not measured off Unix; the configured cap stands.
+#[cfg(not(unix))]
+fn free_space(_dir: &std::path::Path) -> Option<u64> {
+    None
+}
+
 /// Parse a `Content-Length` header into a byte count, if present and well-formed.
 fn content_length(headers: &HeaderMap) -> Option<u64> {
     headers
@@ -1600,6 +1699,18 @@ fn blocked_response(reason: &BlockReason) -> Response<ProxyBody> {
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
+
+    #[test]
+    fn spill_cap_never_exceeds_the_configured_cap_or_the_free_space() {
+        assert!(spill_cap(1 << 20) <= 1 << 20);
+        let free = free_space(&std::env::temp_dir());
+        #[cfg(unix)]
+        assert!(free.is_some_and(|free| free > 0), "statvfs on the temp dir");
+        if let Some(free) = free {
+            assert!(spill_cap(u64::MAX) <= free.saturating_sub(SPILL_RESERVE));
+        }
+    }
+
     use super::*;
 
     #[test]

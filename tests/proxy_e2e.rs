@@ -1152,3 +1152,93 @@ async fn brew_mode_relays_git_tunnels_without_interception() -> Result<()> {
     plain.stop().await;
     Ok(())
 }
+
+/// A scanner that blocks a GGUF model it is shown and clears everything
+/// else, including what it cannot inspect: a 451 proves the oversized body's
+/// head was scanned, a 200 that it was not needed.
+#[derive(Debug)]
+struct BlocksModels;
+
+#[async_trait::async_trait]
+impl Scanner for BlocksModels {
+    async fn scan(&self, req: ScanRequest) -> Verdict {
+        assert_eq!(
+            req.disclosure,
+            Disclosure::Nothing,
+            "a prefix is not the file"
+        );
+        if req.body.starts_with(b"GGUF") {
+            Verdict::Block(BlockReason::Hostile)
+        } else {
+            Verdict::Allow
+        }
+    }
+    async fn scan_disk(&self, _req: DiskScanRequest) -> Verdict {
+        Verdict::Allow
+    }
+    fn scan_limit(&self, _url: &str, _limit: u64, _size: Option<u64>) -> Verdict {
+        Verdict::Allow
+    }
+    fn uninspectable(&self, _url: &str, why: &str) -> Verdict {
+        withheld(why)
+    }
+}
+
+/// `body` as a response with a declared length.
+fn declared_response(body: &[u8]) -> Vec<u8> {
+    let mut response = format!(
+        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        body.len()
+    )
+    .into_bytes();
+    response.extend_from_slice(body);
+    response
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn oversized_model_is_judged_by_its_header() -> Result<()> {
+    drop(rustls::crypto::ring::default_provider().install_default());
+
+    // A model past the inspection limit is not forwarded unscanned: its head
+    // is held and scanned, and a hostile header withholds it.
+    let mut model = b"GGUF\x03\x00\x00\x00".to_vec();
+    model.extend_from_slice(&big_payload());
+    let origin_addr = start_raw_origin(declared_response(&model)).await?;
+    let cfg = Config::default().with_scan_limits(4096, 16 * 1024)?;
+    let proxy = Proxy::new(Arc::new(BlocksModels), cfg)?;
+    let hood_ca = proxy.ca_pem().to_owned();
+    let handle = proxy.spawn().await?;
+
+    let client = client_with_proxy(handle.addr, &hood_ca);
+    let resp = client
+        .get(format!("http://{origin_addr}/model.gguf"))
+        .send()
+        .await?;
+    assert_eq!(resp.status().as_u16(), 451);
+
+    handle.stop().await;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn declared_oversized_body_streams_through_intact_when_allowed() -> Result<()> {
+    drop(rustls::crypto::ring::default_provider().install_default());
+
+    // Not a model: its held head and the rest still reach the client whole.
+    let origin_addr = start_raw_origin(declared_response(&big_payload())).await?;
+    let cfg = Config::default().with_scan_limits(4096, 16 * 1024)?;
+    let proxy = Proxy::new(Arc::new(BlocksModels), cfg)?;
+    let hood_ca = proxy.ca_pem().to_owned();
+    let handle = proxy.spawn().await?;
+
+    let client = client_with_proxy(handle.addr, &hood_ca);
+    let resp = client
+        .get(format!("http://{origin_addr}/big"))
+        .send()
+        .await?;
+    assert_eq!(resp.status(), 200);
+    assert_eq!(resp.bytes().await?.as_ref(), big_payload().as_slice());
+
+    handle.stop().await;
+    Ok(())
+}

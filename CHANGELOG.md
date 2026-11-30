@@ -15,6 +15,8 @@ All notable changes to hood. Versions follow [semantic versioning](https://semve
 - Print the report link on its own line without its scheme, so an 80-column terminal stops wrapping it.
 - Use jemalloc, the allocator the scanner is tuned for, instead of the system's; local scans start faster, most of all on musl systems such as Alpine.
 - Inspect curl, wget and `hood exec` downloads up to 32 GiB instead of 1 GiB, so local model files such as GGUF weights are scanned rather than forwarded unscanned.
+- Judge a GGUF model too large to inspect whole by its first 64 MiB, where its chat template and metadata live, instead of forwarding it unscanned.
+- Never spill a download past the temp volume's free space (less 1 GiB): one that would not fit is forwarded unscanned with a warning, as an oversized one is, instead of filling the disk and blocking on the write error.
 
 ### Platforms
 

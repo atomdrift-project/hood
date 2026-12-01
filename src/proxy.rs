@@ -693,7 +693,11 @@ async fn run_mitm_after_upgrade(
         Ok(0) => return,
         Ok(_) => {}
         Err(e) => {
-            tracing::warn!(authority, error = %e, "tunnel read failed");
+            if is_client_hangup(&e) {
+                tracing::debug!(authority, error = %e, "tunnel read failed");
+            } else {
+                tracing::warn!(authority, error = %e, "tunnel read failed");
+            }
             return;
         }
     }
@@ -714,12 +718,29 @@ async fn run_mitm_after_upgrade(
     let tls = match TlsAcceptor::from(Arc::new(server_config)).accept(io).await {
         Ok(s) => s,
         Err(e) => {
-            tracing::warn!(authority, error = %e, "tls accept failed");
+            if is_client_hangup(&e) {
+                tracing::debug!(authority, error = %e, "tls accept failed");
+            } else {
+                tracing::warn!(authority, error = %e, "tls accept failed");
+            }
             return;
         }
     };
     // From this point on, traffic is plaintext HTTP/1.1 inside our TLS server.
     serve_inbound_tunnel(tls, proxy, format!("https://{authority}")).await;
+}
+
+/// Whether `e` means the client hung up or stalled rather than that hood
+/// failed. Browsers and tools routinely open speculative connections and
+/// drop them mid-handshake, so these are not worth a warning.
+fn is_client_hangup(e: &std::io::Error) -> bool {
+    use std::io::ErrorKind::{
+        BrokenPipe, ConnectionAborted, ConnectionReset, TimedOut, UnexpectedEof,
+    };
+    matches!(
+        e.kind(),
+        UnexpectedEof | ConnectionReset | ConnectionAborted | BrokenPipe | TimedOut
+    )
 }
 
 /// TLS record content type of a handshake, the first byte of every TLS stream.
@@ -1699,6 +1720,19 @@ fn blocked_response(reason: &BlockReason) -> Response<ProxyBody> {
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
+
+    #[test]
+    fn client_hangups_are_told_apart_from_hood_failures() {
+        use std::io::{Error, ErrorKind};
+        let eof = Error::new(ErrorKind::UnexpectedEof, "tls handshake eof");
+        assert!(is_client_hangup(&eof));
+        assert!(is_client_hangup(&Error::from(ErrorKind::TimedOut)));
+        assert!(is_client_hangup(&Error::from(ErrorKind::ConnectionReset)));
+        assert!(!is_client_hangup(&Error::new(
+            ErrorKind::InvalidData,
+            "bad certificate"
+        )));
+    }
 
     #[test]
     fn spill_cap_never_exceeds_the_configured_cap_or_the_free_space() {

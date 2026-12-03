@@ -308,8 +308,8 @@ dependencies = [
 
 [[package]]
 name = "atomdrift-scan"
-version = "3.0.0-rc.1"
-source = "git+https://github.com/atomdrift-project/scan.git#51af27bd1364e97b805cb5df87df43fe71fbb2ce"
+version = "3.0.0-rc.2"
+source = "git+https://github.com/atomdrift-project/scan.git#7e4fd3336bc624467164ef3d257a5f5075024240"
 dependencies = [
  "anyhow",
  "axum",
@@ -340,7 +340,6 @@ dependencies = [
  "reqwest 0.12.28",
  "semver",
  "serde",
- "serde-saphyr 1.3.0",
  "serde_json",
  "sha2 0.11.3",
  "tar",
@@ -883,7 +882,7 @@ checksum = "e0921b3876b3a1df8a1c9f912e7f94342458022c2e84288015893d83c4d62a79"
 [[package]]
 name = "cleave"
 version = "3.3.0-rc.1"
-source = "git+https://github.com/atomdrift-project/cleave.git#c4e8ec0d3dda4ecf722db777ebff93323311e775"
+source = "git+https://github.com/atomdrift-project/cleave.git#e116ae13f69b9ccb7fdaf70b12dc04715a7384d8"
 dependencies = [
  "aho-corasick",
  "anyhow",
@@ -928,7 +927,7 @@ dependencies = [
  "rustc-hash 2.1.3",
  "semver",
  "serde",
- "serde-saphyr 2.2.0",
+ "serde-saphyr",
  "serde_json",
  "sevenz-rust",
  "sha2 0.11.3",
@@ -964,7 +963,7 @@ dependencies = [
 [[package]]
 name = "cleave-macros"
 version = "0.1.0"
-source = "git+https://github.com/atomdrift-project/cleave.git#c4e8ec0d3dda4ecf722db777ebff93323311e775"
+source = "git+https://github.com/atomdrift-project/cleave.git#e116ae13f69b9ccb7fdaf70b12dc04715a7384d8"
 dependencies = [
  "proc-macro-crate",
  "proc-macro2",
@@ -1888,7 +1887,7 @@ dependencies = [
  "roxmltree",
  "rsa",
  "serde",
- "serde-saphyr 2.2.0",
+ "serde-saphyr",
  "serde_json",
  "sha1 0.11.0",
  "sha2 0.11.3",
@@ -2229,16 +2228,6 @@ dependencies = [
  "log",
  "plain",
  "scroll 0.13.0",
-]
-
-[[package]]
-name = "granit-parser"
-version = "1.3.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e20f99e46474f56bd905c56e817ebddcf377a611f94c53ac4649e4d3fa3c0cd0"
-dependencies = [
- "arraydeque",
- "smallvec",
 ]
 
 [[package]]
@@ -3201,7 +3190,7 @@ dependencies = [
 [[package]]
 name = "lzx"
 version = "0.1.0"
-source = "git+https://github.com/atomdrift-project/cleave.git#c4e8ec0d3dda4ecf722db777ebff93323311e775"
+source = "git+https://github.com/atomdrift-project/cleave.git#e116ae13f69b9ccb7fdaf70b12dc04715a7384d8"
 
 [[package]]
 name = "lzxd"
@@ -4947,23 +4936,6 @@ dependencies = [
 
 [[package]]
 name = "serde-saphyr"
-version = "1.3.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b8050abb251097357e24aff63ba2c52a6309ecb7d23a5474023df960a02694d8"
-dependencies = [
- "annotate-snippets",
- "base64 0.23.1",
- "encoding_rs_io",
- "granit-parser 1.3.0",
- "nohash-hasher",
- "num-traits",
- "serde_core",
- "smallvec",
- "zmij",
-]
-
-[[package]]
-name = "serde-saphyr"
 version = "2.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "969cde0349344dbbf58b5f9badbfb8f806db13969364eb8007c057ef687007d9"
@@ -4971,7 +4943,7 @@ dependencies = [
  "annotate-snippets",
  "base64 0.23.1",
  "encoding_rs_io",
- "granit-parser 2.2.0",
+ "granit-parser",
  "nohash-hasher",
  "num-traits",
  "serde_core",
@@ -5431,7 +5403,7 @@ dependencies = [
 [[package]]
 name = "sysmem"
 version = "0.1.0"
-source = "git+https://github.com/atomdrift-project/cleave.git#c4e8ec0d3dda4ecf722db777ebff93323311e775"
+source = "git+https://github.com/atomdrift-project/cleave.git#e116ae13f69b9ccb7fdaf70b12dc04715a7384d8"
 
 [[package]]
 name = "tap"
@@ -6369,7 +6341,7 @@ dependencies = [
 [[package]]
 name = "unpack"
 version = "0.1.0"
-source = "git+https://github.com/atomdrift-project/unpack.git#023025d112236524668a40c98081d3ba823ad058"
+source = "git+https://github.com/atomdrift-project/unpack.git#30d459cf15ab855dc4f98a432d8ef3439e995a46"
 dependencies = [
  "aes 0.9.4",
  "aes-gcm",
@@ -7288,7 +7260,7 @@ checksum = "cfe53a6657fd280eaa890a3bc59152892ffa3e30101319d168b781ed6529b049"
 [[package]]
 name = "yara-classify"
 version = "0.1.0"
-source = "git+https://github.com/atomdrift-project/cleave.git#c4e8ec0d3dda4ecf722db777ebff93323311e775"
+source = "git+https://github.com/atomdrift-project/cleave.git#e116ae13f69b9ccb7fdaf70b12dc04715a7384d8"
 
 [[package]]
 name = "yara-x"

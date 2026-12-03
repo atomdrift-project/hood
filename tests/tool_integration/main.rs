@@ -322,7 +322,6 @@ impl TestOrigin {
 
     /// An HTTPS origin for `127.0.0.1`, under a root of its own that no
     /// client trusts until it is handed [`Self::ca_pem`].
-    #[cfg(unix)]
     async fn spawn_tls() -> Result<Self> {
         use rcgen::{CertificateParams, Issuer, KeyPair};
         use rustls::pki_types::PrivatePkcs8KeyDer;

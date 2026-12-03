@@ -58,6 +58,11 @@ pub struct ChildEnv {
     ca_pem_path: PathBuf,
     /// curl config carrying the proxy and CA to Homebrew's curl.
     brew_curlrc_path: PathBuf,
+    /// curl config carrying the proxy and CA alone, for pacman's
+    /// `XferCommand`.
+    curlrc_path: PathBuf,
+    /// The private directory holding the files above, and pacman's config.
+    dir: PathBuf,
     /// macOS Go module/sumdb bridge settings, when enabled for this run.
     go: Option<GoChildEnv>,
 }
@@ -211,12 +216,16 @@ impl ChildEnv {
                 out.insert("HOMEBREW_NO_AUTO_UPDATE", OsString::from("0"));
             }
             // System package managers reach the network through one of a few
-            // TLS backends: libcurl (pacman's libalpm, dnf's librepo, zypper's
-            // libzypp, rpm) reads CURL_CA_BUNDLE/SSL_CERT_FILE; libfetch
-            // (FreeBSD pkg, Alpine apk-tools) reads SSL_CA_CERT_FILE; makepkg
-            // shells out to curl DLAGENTs. We set every CA-file var these
-            // backends honor — each tool consults the one matching its stack
-            // and ignores the rest, which keeps the overlay backend-agnostic.
+            // TLS backends: libfetch (FreeBSD pkg, Alpine apk-tools) reads
+            // SSL_CA_CERT_FILE; makepkg shells out to curl DLAGENTs, which
+            // read CURL_CA_BUNDLE/SSL_CERT_FILE. We set every CA-file var
+            // these backends honor — each tool consults the one matching its
+            // stack and ignores the rest, which keeps the overlay
+            // backend-agnostic. libcurl itself reads none of them, so pacman
+            // and dnf are pointed at hood's CA through their own settings
+            // instead (`ChildEnv::pacman_args`, `ChildEnv::dnf_args`).
+            // zypper's libzypp takes a CA directory only from each repository
+            // URL's `ssl_capath`, which hood does not yet set.
             TrustProfile::SystemCurl => {
                 out.insert("CURL_CA_BUNDLE", ca.clone());
                 out.insert("SSL_CERT_FILE", ca.clone());
@@ -265,6 +274,140 @@ impl ChildEnv {
         }
         out
     }
+}
+
+impl ChildEnv {
+    /// pacman's arguments, with `--config` naming a copy of the user's
+    /// pacman.conf whose downloads go through hood.
+    ///
+    /// libalpm downloads with libcurl, which reads no CA variable at all:
+    /// `CURL_CA_BUNDLE` and `SSL_CERT_FILE` are the curl tool's, and libcurl
+    /// trusts only the bundle it was built with, so every mirror fails on
+    /// hood's certificate. pacman's `XferCommand` hands each download to a
+    /// command instead; the copy sets it to the real `curl`, given the proxy
+    /// and CA by a config file rather than the environment, which `sudo` may
+    /// strip. pacman runs that command itself, as root, outside the
+    /// `DownloadUser` sandbox. An `XferCommand` of the user's own comes later
+    /// in the copy and so still wins.
+    ///
+    /// The arguments come back untouched when pacman reads its config inside
+    /// a `--sysroot`, when the config cannot be read (pacman reports that
+    /// itself), or when a path cannot be spelled in `XferCommand`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the copy cannot be written.
+    pub(super) fn pacman_args(&self, args: Vec<OsString>, curl: &Path) -> Result<Vec<OsString>> {
+        let Some((config, rest)) = split_pacman_config(&args) else {
+            return Ok(args);
+        };
+        let user_conf = match std::fs::read(&config) {
+            Ok(conf) => conf,
+            Err(error) => {
+                tracing::debug!(config = %config.display(), %error, "pacman config unreadable");
+                return Ok(args);
+            }
+        };
+        let Some(conf) = pacman_conf(&user_conf, curl, &self.curlrc_path) else {
+            tracing::warn!(
+                curl = %curl.display(),
+                curlrc = %self.curlrc_path.display(),
+                "path unusable in pacman's XferCommand; pacman will not trust hood"
+            );
+            return Ok(args);
+        };
+        let path = self.dir.join("pacman.conf");
+        std::fs::write(&path, conf).context("write pacman config")?;
+        let mut out = vec![OsString::from("--config"), path.into_os_string()];
+        out.extend(rest);
+        Ok(out)
+    }
+}
+
+impl ChildEnv {
+    /// dnf's (and yum's) arguments, with hood's CA as every repository's
+    /// `sslcacert`.
+    ///
+    /// librepo downloads with libcurl and hands it a CA only from that
+    /// option, so the CA variables never reach it. The main option is what
+    /// repositories inherit, including those from `--repofrompath`; the
+    /// `*.` one outranks a repository's own, such as subscription-manager's
+    /// CDN CA. dnf applies equal command-line settings in order, so these go
+    /// last, ahead of any `--` that ends the options.
+    pub(super) fn dnf_args(&self, mut args: Vec<OsString>) -> Vec<OsString> {
+        let setopt = |key: &str| {
+            let mut opt = OsString::from(format!("--setopt={key}="));
+            opt.push(&self.ca_pem_path);
+            opt
+        };
+        let end = args
+            .iter()
+            .position(|arg| arg == "--")
+            .unwrap_or(args.len());
+        args.splice(end..end, [setopt("sslcacert"), setopt("*.sslcacert")]);
+        args
+    }
+}
+
+/// The config pacman reads, and the arguments without the `--config` that
+/// named it: pacman keeps the last `--config`, and hood's must be the one.
+/// `None` when a `--sysroot` makes pacman read its config inside the guest,
+/// where hood's copy is not.
+fn split_pacman_config(args: &[OsString]) -> Option<(PathBuf, Vec<OsString>)> {
+    let mut config = PathBuf::from("/etc/pacman.conf");
+    let mut rest = Vec::with_capacity(args.len());
+    let mut iter = args.iter();
+    while let Some(arg) = iter.next() {
+        let text = arg.to_string_lossy();
+        if text == "--" {
+            rest.push(arg.clone());
+            rest.extend(iter.cloned());
+            break;
+        }
+        if text == "--sysroot" || text.starts_with("--sysroot=") {
+            return None;
+        }
+        if text == "--config" {
+            match iter.next() {
+                Some(value) => config = PathBuf::from(value),
+                // pacman reports the missing value.
+                None => rest.push(arg.clone()),
+            }
+        } else if let Some(value) = text.strip_prefix("--config=") {
+            // A path that is not UTF-8 would not survive the lossy text.
+            arg.to_str()?;
+            config = PathBuf::from(value);
+        } else {
+            rest.push(arg.clone());
+        }
+    }
+    Some((config, rest))
+}
+
+/// `user_conf` led by an `[options]` section whose `XferCommand` downloads
+/// with `curl` under the curl config `curlrc`. pacman accepts any number of
+/// `[options]` sections and keeps the last `XferCommand`, so the user's own
+/// settings, an `XferCommand` among them, all still apply. `None` when a path
+/// cannot be one `XferCommand` word.
+fn pacman_conf(user_conf: &[u8], curl: &Path, curlrc: &Path) -> Option<Vec<u8>> {
+    let curl = xfer_word(curl)?;
+    let curlrc = xfer_word(curlrc)?;
+    // pacman.conf(5)'s own curl example, plus hood's config.
+    let mut out = format!(
+        "# Written by hood: downloads go through its proxy.\n[options]\nXferCommand = {curl} -K {curlrc} -L -C - -f -o %o %u\n\n"
+    )
+    .into_bytes();
+    out.extend_from_slice(user_conf);
+    Some(out)
+}
+
+/// `path` as one word of an `XferCommand`, which pacman splits at whitespace
+/// and unquotes. Inside double quotes `\"` is an escape, so a path holding a
+/// quote or backslash is refused, as is a line break, which would end the
+/// directive.
+fn xfer_word(path: &Path) -> Option<String> {
+    let path = path.to_str()?;
+    (!path.contains(['"', '\\', '\n', '\r'])).then(|| format!("\"{path}\""))
 }
 
 /// The curl config handed to Homebrew as `HOMEBREW_CURLRC`.
@@ -331,11 +474,16 @@ pub fn prepare_child_env(proxy_addr: SocketAddr, ca_pem: &str) -> Result<Prepare
         brew_curlrc(&proxy_url, &pem_path, user_curlrc.as_deref()),
     )
     .context("write Homebrew curl config")?;
+    let curlrc_path = dir.path().join("curlrc");
+    std::fs::write(&curlrc_path, brew_curlrc(&proxy_url, &pem_path, None))
+        .context("write curl config")?;
     Ok(PreparedChildEnv {
         env: ChildEnv {
             proxy_url,
             ca_pem_path: pem_path,
             brew_curlrc_path,
+            curlrc_path,
+            dir: dir.path().to_path_buf(),
             go: None,
         },
         _ca_dir: dir,
@@ -352,6 +500,8 @@ mod tests {
             proxy_url: "http://127.0.0.1:12345".into(),
             ca_pem_path: PathBuf::from("/tmp/hood.pem"),
             brew_curlrc_path: PathBuf::from("/tmp/brew-curlrc"),
+            curlrc_path: PathBuf::from("/tmp/curlrc"),
+            dir: PathBuf::from("/tmp"),
             go: None,
         }
     }
@@ -450,6 +600,125 @@ mod tests {
         );
         let relative = brew_curlrc("http://p", ca, Some(OsStr::new("1")));
         assert_eq!(relative, brew_curlrc("http://p", ca, None));
+    }
+
+    fn osv(args: &[&str]) -> Vec<OsString> {
+        args.iter().map(OsString::from).collect()
+    }
+
+    #[test]
+    fn pacman_config_defaults_and_the_last_one_named_wins() {
+        let (config, rest) = split_pacman_config(&osv(&["-Syu"])).unwrap();
+        assert_eq!(config, Path::new("/etc/pacman.conf"));
+        assert_eq!(rest, osv(&["-Syu"]));
+
+        let args = osv(&["--config", "/a.conf", "-S", "--config=/b.conf", "vim"]);
+        let (config, rest) = split_pacman_config(&args).unwrap();
+        assert_eq!(config, Path::new("/b.conf"));
+        assert_eq!(rest, osv(&["-S", "vim"]));
+    }
+
+    /// After `--`, a `--config` is a package name, not an option.
+    #[test]
+    fn pacman_config_after_double_dash_is_a_target() {
+        let args = osv(&["-S", "--", "--config", "x"]);
+        let (config, rest) = split_pacman_config(&args).unwrap();
+        assert_eq!(config, Path::new("/etc/pacman.conf"));
+        assert_eq!(rest, args);
+    }
+
+    #[test]
+    fn pacman_sysroot_keeps_its_own_config() {
+        assert!(split_pacman_config(&osv(&["--sysroot", "/mnt", "-S", "vim"])).is_none());
+        assert!(split_pacman_config(&osv(&["--sysroot=/mnt", "-S", "vim"])).is_none());
+    }
+
+    #[test]
+    fn pacman_conf_leads_with_hoods_xfercommand() {
+        let conf = pacman_conf(
+            b"[options]\nXferCommand = /mine %u %o\n",
+            Path::new("/usr/bin/curl"),
+            Path::new("/tmp/hood ca/curlrc"),
+        )
+        .unwrap();
+        let conf = String::from_utf8(conf).unwrap();
+        let hood = conf
+            .find(
+                "XferCommand = \"/usr/bin/curl\" -K \"/tmp/hood ca/curlrc\" -L -C - -f -o %o %u\n",
+            )
+            .unwrap();
+        // The user's own comes after, so pacman keeps theirs.
+        assert!(conf.find("XferCommand = /mine").unwrap() > hood, "{conf}");
+        assert!(conf.contains("\n[options]\nXferCommand"), "{conf}");
+    }
+
+    #[test]
+    fn pacman_conf_refuses_paths_xfercommand_cannot_spell() {
+        let curlrc = Path::new("/tmp/curlrc");
+        for bad in ["/odd\"dir/curl", "/odd\\dir/curl", "/odd\ndir/curl"] {
+            assert!(
+                pacman_conf(b"", Path::new(bad), curlrc).is_none(),
+                "{bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn pacman_args_point_pacman_at_a_copy_of_its_config() {
+        let dir = tempfile::tempdir().unwrap();
+        let user = dir.path().join("user.conf");
+        std::fs::write(&user, "[core]\nServer = https://example.invalid\n").unwrap();
+        let mut env = fake_env();
+        env.dir = dir.path().to_path_buf();
+        let args = vec![
+            OsString::from("--config"),
+            user.into_os_string(),
+            OsString::from("-Syw"),
+        ];
+        let out = env.pacman_args(args, Path::new("/usr/bin/curl")).unwrap();
+        let ours = dir.path().join("pacman.conf");
+        assert_eq!(
+            out,
+            vec![
+                OsString::from("--config"),
+                ours.clone().into(),
+                "-Syw".into()
+            ]
+        );
+        let conf = std::fs::read_to_string(ours).unwrap();
+        assert!(conf.contains("-K \"/tmp/curlrc\""), "{conf}");
+        assert!(
+            conf.ends_with("[core]\nServer = https://example.invalid\n"),
+            "{conf}"
+        );
+
+        // A config pacman cannot read is left for pacman to report.
+        let missing = osv(&["--config", "/nonexistent/pacman.conf", "-S", "vim"]);
+        assert_eq!(
+            env.pacman_args(missing.clone(), Path::new("/usr/bin/curl"))
+                .unwrap(),
+            missing
+        );
+    }
+
+    #[test]
+    fn dnf_args_set_hoods_ca_for_every_repository_last() {
+        let env = fake_env();
+        let ours = osv(&[
+            "--setopt=sslcacert=/tmp/hood.pem",
+            "--setopt=*.sslcacert=/tmp/hood.pem",
+        ]);
+        let args = osv(&["download", "--setopt=fedora.sslcacert=/mine.pem", "vim"]);
+        let mut want = args.clone();
+        want.extend(ours.clone());
+        assert_eq!(env.dnf_args(args), want);
+
+        // After `--`, an argument is a package name.
+        let out = env.dnf_args(osv(&["install", "--", "-odd"]));
+        let mut want = osv(&["install"]);
+        want.extend(ours);
+        want.extend(osv(&["--", "-odd"]));
+        assert_eq!(out, want);
     }
 
     #[test]

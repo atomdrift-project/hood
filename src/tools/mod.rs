@@ -246,6 +246,7 @@ tools! {
     /// RHEL; dnf's verbs.
     Yum => spec("yum", Linux, TrustProfile::SystemCurl, Fetch::verbs(DNF_FETCHES)),
     /// openSUSE. libzypp links libcurl. Long verbs and their short aliases.
+    /// Run unscanned; see [`Tool::unscanned`].
     Zypper => spec("zypper", Linux, TrustProfile::SystemCurl, Fetch::verbs(&[
         "install", "in", "remove-and-install", "update", "up", "dist-upgrade", "dup", "patch",
         "download", "source-download", "source-install", "si", "install-new-recommends", "inr",
@@ -300,6 +301,19 @@ impl Tool {
     #[must_use]
     pub const fn name(self) -> &'static str {
         self.spec().name
+    }
+
+    /// Why hood runs this tool's fetches straight through, unscanned: a tool
+    /// hood cannot make trust its certificate would fail every HTTPS
+    /// download behind the proxy. `None` for every tool hood protects.
+    #[must_use]
+    pub const fn unscanned(self) -> Option<&'static str> {
+        match self {
+            // libzypp sets curl's CA directory itself, to /etc/ssl/certs or a
+            // repository URL's `ssl_capath`, and reads no CA variable.
+            Self::Zypper => Some("libzypp trusts only the system's certificates, not hood's"),
+            _ => None,
+        }
     }
 
     /// The tool named `name`, if hood wraps one.

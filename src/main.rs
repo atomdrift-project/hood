@@ -290,6 +290,11 @@ async fn run(command: Command, verbose: bool) -> Result<i32> {
         Dispatch::Passthrough(child_args) => {
             return run_tool(&program, child_args, None, shim_dir.as_deref()).await;
         }
+        Dispatch::Unscanned(child_args, reason) => {
+            let name = program.tool().map_or("this command", Tool::name);
+            eprintln!("hood: {name} downloads are not scanned: {reason}");
+            return run_tool(&program, child_args, None, shim_dir.as_deref()).await;
+        }
         Dispatch::Intercept(child_args) => child_args,
     };
 

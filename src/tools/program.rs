@@ -239,6 +239,22 @@ pub async fn run_tool(
 ) -> Result<i32> {
     let binary = program.resolve(shim_dir)?;
     let mut command = Command::new(&*binary);
+    let args = match env {
+        Some(PreparedChildEnv { env, .. }) if program.tool() == Some(Tool::Pacman) => {
+            if let Some(curl) = resolve_real_binary("curl", shim_dir) {
+                env.pacman_args(args, &curl)?
+            } else {
+                tracing::warn!("no real curl on PATH; pacman will not trust hood");
+                args
+            }
+        }
+        Some(PreparedChildEnv { env, .. })
+            if matches!(program.tool(), Some(Tool::Dnf | Tool::Yum)) =>
+        {
+            env.dnf_args(args)
+        }
+        _ => args,
+    };
     command.args(args);
     if let Some(PreparedChildEnv { env, .. }) = env {
         command.args(env.args_for_program(program));

@@ -12,6 +12,9 @@ pub enum Dispatch {
     Intercept(Vec<OsString>),
     /// Exec the tool directly — no proxy needed for this subcommand.
     Passthrough(Vec<OsString>),
+    /// Exec the tool directly although it fetches: hood cannot get between
+    /// it and the network, for the reason given.
+    Unscanned(Vec<OsString>, &'static str),
 }
 
 /// Classify a tool invocation: through the proxy, or straight through?
@@ -45,6 +48,9 @@ pub fn dispatch(tool: Tool, args: Vec<OsString>, scripts_chosen: bool) -> Dispat
     };
     if !fetches {
         return Dispatch::Passthrough(args);
+    }
+    if let Some(reason) = tool.unscanned() {
+        return Dispatch::Unscanned(args, reason);
     }
     if let Fetch::Verbs { installs, bare, .. } = tool.spec().fetch {
         let lead = if positionals(&args).next().is_none() {
@@ -283,14 +289,14 @@ mod tests {
     fn intercept_args(d: Dispatch) -> Vec<OsString> {
         match d {
             Dispatch::Intercept(a) => a,
-            Dispatch::Passthrough(a) => panic!("expected Intercept, got Passthrough({a:?})"),
+            other => panic!("expected Intercept, got {other:?}"),
         }
     }
 
     fn passthrough_args(d: Dispatch) -> Vec<OsString> {
         match d {
             Dispatch::Passthrough(a) => a,
-            Dispatch::Intercept(a) => panic!("expected Passthrough, got Intercept({a:?})"),
+            other => panic!("expected Passthrough, got {other:?}"),
         }
     }
 
@@ -303,12 +309,18 @@ mod tests {
         Proxied,
         /// Runs behind the proxy with `--ignore-scripts` added.
         NoScripts,
+        /// Fetches, but runs untouched with a warning.
+        Unscanned,
     }
 
     fn expect(tool: Tool, line: &str) -> Expect {
         let args: Vec<OsString> = line.split_whitespace().map(OsString::from).collect();
         match dispatch(tool, args.clone(), false) {
             Dispatch::Passthrough(_) => Expect::Local,
+            Dispatch::Unscanned(out, _) => {
+                assert_eq!(out, args, "{tool} {line}");
+                Expect::Unscanned
+            }
             Dispatch::Intercept(out) if out == args => Expect::Proxied,
             Dispatch::Intercept(out) => {
                 assert_eq!(out.len(), args.len() + 1, "{tool} {line}: {out:?}");
@@ -323,7 +335,7 @@ mod tests {
 
     #[test]
     fn verbs_decide_proxying_and_only_installs_lose_their_scripts() {
-        use Expect::{Local, NoScripts, Proxied};
+        use Expect::{Local, NoScripts, Proxied, Unscanned};
         for (tool, line, want) in [
             // A flag's value does not hide the verb that follows it.
             (Tool::Npm, "--prefix /tmp install lodash", NoScripts),
@@ -367,7 +379,7 @@ mod tests {
             (Tool::Brew, "update", Proxied),
             (Tool::Brew, "list", Local),
             (Tool::Dnf, "builddep foo.spec", Proxied),
-            (Tool::Zypper, "ve", Proxied),
+            (Tool::Zypper, "ve", Unscanned),
             (Tool::Apk, "fix", Proxied),
         ] {
             assert_eq!(expect(tool, line), want, "{tool} {line}");
@@ -749,16 +761,19 @@ mod tests {
         let _v = passthrough_args(dispatch(Tool::Yum, vec![os("remove"), os("nano")], false));
     }
 
+    /// zypper's fetches run untouched, but are told apart so hood can say
+    /// they went unscanned; a local command says nothing.
     #[test]
-    fn zypper_short_and_long_verbs_intercepted() {
-        let _v = intercept_args(dispatch(Tool::Zypper, vec![os("in"), os("vim")], false));
-        let _v = intercept_args(dispatch(Tool::Zypper, vec![os("dup")], false));
-        let _v = intercept_args(dispatch(
-            Tool::Zypper,
-            vec![os("download"), os("vim")],
-            false,
-        ));
-        let _v = passthrough_args(dispatch(Tool::Zypper, vec![os("search"), os("vim")], false));
+    fn zypper_fetches_run_unscanned() {
+        use Expect::{Local, Unscanned};
+        for (line, want) in [
+            ("in vim", Unscanned),
+            ("dup", Unscanned),
+            ("download vim", Unscanned),
+            ("search vim", Local),
+        ] {
+            assert_eq!(expect(Tool::Zypper, line), want, "zypper {line}");
+        }
     }
 
     #[test]

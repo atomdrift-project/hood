@@ -114,6 +114,11 @@ async fn every_supported_command_is_intercepted_with_stand_ins() -> Result<()> {
         if *tool == Tool::Go && cfg!(windows) {
             continue;
         }
+        // A tool hood runs unscanned is never intercepted; its own test
+        // (`rpm::zypper_runs_unscanned`) covers that.
+        if tool.unscanned().is_some() {
+            continue;
+        }
         let origin_url = if *tool == Tool::Go && cfg!(target_os = "macos") {
             origin.go_url()
         } else {
@@ -141,6 +146,12 @@ async fn every_supported_command_is_intercepted_with_stand_ins() -> Result<()> {
         assert_eq!(fs::read_to_string(dir.join("out"))?, TOOL_MARKER, "{name}");
         let recorded = fs::read_to_string(dir.join("argv"))?;
         let received: Vec<&str> = recorded.lines().collect();
+        // hood leads pacman's arguments with a config of its own, where the
+        // host has a pacman.conf to copy.
+        let received = match received.as_slice() {
+            ["--config", _, rest @ ..] if *tool == Tool::Pacman => rest,
+            all => all,
+        };
         assert!(
             received.starts_with(args),
             "{name} received {received:?}, expected it to start with {args:?}"

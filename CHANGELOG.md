@@ -12,6 +12,9 @@ All notable changes to hood. Versions follow [semantic versioning](https://semve
 
 ### Fixes
 
+- Fix pacman downloads failing with "self-signed certificate in certificate chain": libcurl ignores `CURL_CA_BUNDLE` and `SSL_CERT_FILE`, so pacman now downloads with curl through an `XferCommand` in a copy of its config. Downloads run one at a time.
+- Fix dnf and yum downloads failing on Hood's certificate the same way: Hood now passes its CA as every repository's `sslcacert`.
+- Breaking: stop proxying zypper, whose HTTPS downloads failed on Hood's certificate: libzypp trusts only the system's. It runs untouched, with a warning that its downloads are not scanned.
 - Print the report link on its own line without its scheme, so an 80-column terminal stops wrapping it.
 - Use jemalloc, the allocator the scanner is tuned for, instead of the system's; local scans start faster, most of all on musl systems such as Alpine.
 - Inspect curl, wget and `hood exec` downloads up to 32 GiB instead of 1 GiB, so local model files such as GGUF weights are scanned rather than forwarded unscanned.

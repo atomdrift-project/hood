@@ -979,30 +979,20 @@ fn sanitize(s: &str) -> std::borrow::Cow<'_, str> {
     )
 }
 
-/// A URL as hood shows it, in panels and logs: sanitized, and without the
-/// userinfo, query, and fragment that carry credentials and signatures —
-/// `?token=`, presigned object-storage links — into terminals and CI logs,
-/// which are often public. `?…` marks an elided query or fragment.
+/// A URL as hood shows it, in panels and logs: sanitized and whole, less any
+/// userinfo. The query stays, signatures and tokens included: it tells one
+/// download from another, and a signed link cannot be fetched again without it.
 pub(crate) struct ShownUrl<'a>(pub(crate) &'a str);
 
 impl std::fmt::Display for ShownUrl<'_> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let Ok(mut url) = url::Url::parse(self.0) else {
-            // Not a URL hood built; keep only what precedes any query.
-            let head = self.0.split(['?', '#']).next().unwrap_or_default();
-            return f.write_str(&sanitize(head));
+            return f.write_str(&sanitize(self.0));
         };
-        let elided = url.query().is_some() || url.fragment().is_some();
-        url.set_query(None);
-        url.set_fragment(None);
         // Both fail only for URLs that cannot carry userinfo at all.
         let _ = url.set_username("");
         let _ = url.set_password(None);
-        f.write_str(&sanitize(url.as_str()))?;
-        if elided {
-            f.write_str("?…")?;
-        }
-        Ok(())
+        f.write_str(&sanitize(url.as_str()))
     }
 }
 
@@ -1020,7 +1010,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn shown_urls_drop_credentials_queries_and_fragments() {
+    fn shown_urls_are_whole_but_for_userinfo() {
         assert_eq!(
             ShownUrl("https://registry.example/pkg.tgz").to_string(),
             "https://registry.example/pkg.tgz"
@@ -1028,8 +1018,14 @@ mod tests {
         let shown =
             ShownUrl("https://user:pw@bucket.example/a.tgz?X-Amz-Signature=sig&token=secret#frag")
                 .to_string();
-        assert_eq!(shown, "https://bucket.example/a.tgz?…");
-        assert_eq!(ShownUrl("not a url?token=secret").to_string(), "not a url");
+        assert_eq!(
+            shown,
+            "https://bucket.example/a.tgz?X-Amz-Signature=sig&token=secret#frag"
+        );
+        assert_eq!(
+            ShownUrl("not a url?token=secret").to_string(),
+            "not a url?token=secret"
+        );
     }
 
     #[test]
@@ -1713,8 +1709,10 @@ mod tests {
         let s = framed(200, |w, c| write_unscanned_pretty(w, &p, c));
         assert!(s.contains("UNSCANNED"), "{s}");
         assert!(s.contains("3.1 GB exceeds the 2.0 GB scan limit"), "{s}");
-        assert!(s.contains("https://cdn.example/big.iso?…"), "{s}");
-        assert!(!s.contains("secret"), "{s}");
+        assert!(
+            s.contains("https://cdn.example/big.iso?signature=secret"),
+            "{s}"
+        );
 
         let undeclared = UnscannedPanel { size: None, ..p };
         let mut buf = Vec::new();
@@ -1725,7 +1723,7 @@ mod tests {
             "{line}"
         );
         assert!(
-            line.contains("hood forward url=https://cdn.example/big.iso?…"),
+            line.contains("hood forward url=https://cdn.example/big.iso?signature=secret"),
             "{line}"
         );
         assert!(line.contains("size_bytes=unknown"), "{line}");

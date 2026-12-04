@@ -34,7 +34,7 @@ Hood is a supply-chain firewall unlike any other: it judges what a download does
 - Treat responses compressed despite an identity request as uninspectable, so encoded payloads cannot pass as scanned.
 - Refuse HTTPS-to-HTTP redirects through the Go loopback bridge, since Go cannot see the downgrade itself.
 - Load rules only from the installed tree, so a checkout's own traits directory cannot supply detection rules.
-- Strip credentials, queries and fragments from URLs in panels and logs, keeping presigned tokens out of CI.
+- Strip userinfo credentials from URLs in panels and logs.
 - Replace Unicode bidi overrides in panels, blocking Trojan Source-style display spoofing.
 - Breaking: never tell Beamline about downloads requested with credentials or cookies, not even by SHA-256.
 - Analyze bodies under 20 bytes locally, since their hashes are guessable and shared by unrelated servers.

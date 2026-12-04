@@ -764,8 +764,11 @@ fn init_logging(verbose: bool) {
     let filter = if verbose {
         tracing_subscriber::EnvFilter::new("hood=debug,scan=info,cleave=warn")
     } else {
-        tracing_subscriber::EnvFilter::try_from_default_env()
-            .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("hood=info,warn"))
+        // cleave and filefacts warn about slow or partly parsed files. Those are
+        // notes for whoever tunes the analyzers, and they tear the progress line.
+        tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| {
+            tracing_subscriber::EnvFilter::new("hood=info,warn,cleave=error,filefacts=error")
+        })
     };
     // Fails only if a global subscriber is already set, and nothing else in
     // hood sets one.

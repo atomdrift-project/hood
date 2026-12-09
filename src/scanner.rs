@@ -11,7 +11,7 @@
 use std::ops::ControlFlow;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
 use anyhow::{Context, Result};
@@ -218,8 +218,8 @@ pub enum ScanPolicy {
     /// Block everything non-benign, including scan errors. Default.
     #[default]
     Strict,
-    /// Forward when the scanner errors out (e.g. trait load failure, malformed
-    /// payload). Block hostile and suspicious classifications.
+    /// Forward when the scanner errors out on a payload (e.g. uninspectable
+    /// encoding, malformed payload). Block hostile and suspicious classifications.
     AllowErrors,
     /// Forward errors and suspicious; block hostile only.
     AllowSuspicious,
@@ -234,6 +234,8 @@ pub enum ScanPolicy {
 /// analyzer are initialized once, shared by concurrent downloads.
 pub struct AtomScanner {
     analyzer: OnceCell<std::result::Result<Arc<Analyzer>, String>>,
+    /// Ensures a failed analyzer/model load is warned about at most once per run.
+    analyzer_warned: AtomicBool,
     /// Where the models are. `None` resolves them through scan, which honors
     /// `SCAN_MODELS_DIR`; unit tests name a directory with none.
     model_dir: Option<PathBuf>,
@@ -375,6 +377,7 @@ impl AtomScanner {
         };
         Self {
             analyzer: OnceCell::new(),
+            analyzer_warned: AtomicBool::new(false),
             model_dir: None,
             remote,
             policy,
@@ -414,9 +417,8 @@ impl AtomScanner {
             .clone()
     }
 
-    async fn analyzer(&self) -> Result<Arc<Analyzer>> {
-        let result = self
-            .analyzer
+    async fn analyzer(&self) -> std::result::Result<Arc<Analyzer>, String> {
+        self.analyzer
             .get_or_init(|| async {
                 let model_dir = self.model_dir.clone();
                 tokio::task::spawn_blocking(move || {
@@ -439,11 +441,8 @@ impl AtomScanner {
                 // Cached once for every download, so kept as its rendered chain.
                 .map_err(|error| format!("{error:#}"))
             })
-            .await;
-        result
-            .as_ref()
-            .cloned()
-            .map_err(|error| anyhow::anyhow!("{error}"))
+            .await
+            .clone()
     }
 
     /// What can start before a download's bytes arrive: Beamline's analysis
@@ -585,7 +584,8 @@ impl AtomScanner {
         let record = assessment.as_ref().filter(|a| a.describes(&digest));
         match result {
             Ok(result) => self.classify_result(url, &digest, &result, record, sighting),
-            Err(error) => self.scan_error(url, &format!("{error:#}")),
+            Err(LocalError::Unavailable(error)) => self.analyzer_unavailable(url, &error),
+            Err(LocalError::Scan(error)) => self.scan_error(url, &format!("{error:#}")),
         }
     }
 
@@ -675,25 +675,26 @@ impl AtomScanner {
     }
 
     /// Run `job` on the local analyzer, off the async runtime.
-    async fn analyze<F>(&self, job: F) -> Result<ScanResult>
+    async fn analyze<F>(&self, job: F) -> std::result::Result<ScanResult, LocalError>
     where
         F: FnOnce(&Analyzer) -> Result<ScanResult> + Send + 'static,
     {
-        let analyzer = self.analyzer().await?;
+        let analyzer = self.analyzer().await.map_err(LocalError::Unavailable)?;
         let result = tokio::task::spawn_blocking(move || job(&analyzer))
             .await
             .context("scan task join")
-            .flatten()?;
+            .flatten()
+            .map_err(LocalError::Scan)?;
         if !result.probability.is_finite()
             || !(0.0..=1.0).contains(&result.probability)
             || !result.threshold.is_finite()
             || !(0.0..=1.0).contains(&result.threshold)
         {
-            anyhow::bail!(
+            return Err(LocalError::Scan(anyhow::anyhow!(
                 "scanner returned invalid probability/threshold ({:?}/{:?})",
                 result.probability,
                 result.threshold,
-            );
+            )));
         }
         Ok(result)
     }
@@ -837,6 +838,26 @@ impl AtomScanner {
         verdict
     }
 
+    /// Allow a payload through when the local analyzer could not be loaded.
+    ///
+    /// A broken or missing model is a process-wide condition, not a finding on
+    /// any single download: warn once for the run instead of per request, and
+    /// never block traffic because local analysis could not start. Bloom
+    /// filters and Beamline still enforce their verdicts.
+    fn analyzer_unavailable(&self, url: &str, error: &str) -> Verdict {
+        tracing::debug!(
+            url = %ShownUrl(url),
+            "local analyzer unavailable; forwarding without local analysis"
+        );
+        if let Some(status) = &self.status {
+            status.record_error(Disposition::Forwarded);
+        }
+        if !self.analyzer_warned.swap(true, Ordering::Relaxed) {
+            crate::output::emit_analyzer_unavailable(error);
+        }
+        Verdict::Allow
+    }
+
     /// Decide a payload hood could not judge, for the reason `error`, under
     /// the active policy, and show why.
     fn scan_error(&self, url: &str, error: &str) -> Verdict {
@@ -858,6 +879,14 @@ impl AtomScanner {
         });
         verdict
     }
+}
+
+/// Why local analysis could not produce a [`ScanResult`].
+enum LocalError {
+    /// The local analyzer (models or rules) could not be loaded for this run.
+    Unavailable(String),
+    /// The loaded analyzer failed to judge this specific payload.
+    Scan(anyhow::Error),
 }
 
 /// The verdict a Bloom decision settles on its own, if any. Pure: the caller
@@ -955,7 +984,8 @@ fn refresh_bloom() {
 /// paid-feed refreshes. Left to the first scan, the download happens inside a
 /// request, and package managers abandon a transfer that sends nothing for a
 /// few seconds (pacman after 10). Failures are logged and left to the lazy
-/// analyzer load, which applies the scan policy per download.
+/// analyzer load, which warns once and lets downloads continue without local
+/// analysis.
 ///
 /// Blocking: network and disk I/O.
 pub fn prepare() {
@@ -1439,6 +1469,7 @@ mod tests {
     ) -> AtomScanner {
         AtomScanner {
             analyzer: OnceCell::new(),
+            analyzer_warned: AtomicBool::new(false),
             model_dir: Some(model_dir),
             remote,
             policy,
@@ -1640,11 +1671,15 @@ mod tests {
                 body,
             ))
             .await;
-        // Not Beamline's suspicion: the local analyzer was asked.
-        assert!(matches!(verdict, Verdict::Block(BlockReason::ScanError(_))));
+        // Not Beamline's suspicion: the local analyzer was asked, and its
+        // missing model forwards with a warning rather than blocking.
+        assert_eq!(verdict, Verdict::Allow);
         assert!(matches!(scanner.analyzer.get(), Some(Err(_))));
-        assert_eq!(scanner.status.as_ref().unwrap().snapshot().total(), 1);
-        assert_eq!(scanner.status.unwrap().snapshot().suspicious_blocked, 0);
+        assert!(scanner.analyzer_warned.load(Ordering::Relaxed));
+        let summary = scanner.status.as_ref().unwrap().snapshot();
+        assert_eq!(summary.total(), 1);
+        assert_eq!(summary.errors_forwarded, 1);
+        assert_eq!(summary.suspicious_blocked, 0);
     }
 
     /// `OK`, `{"success":true}` and the like are what unrelated servers all
@@ -1675,9 +1710,11 @@ mod tests {
                     body,
                 ))
                 .await;
-            // Still analyzed, on this machine.
-            assert!(matches!(verdict, Verdict::Block(BlockReason::ScanError(_))));
+            // Still sent to local analysis on this machine; a missing model
+            // warns and allows rather than blocking.
+            assert_eq!(verdict, Verdict::Allow);
             assert!(matches!(scanner.analyzer.get(), Some(Err(_))));
+            assert!(scanner.analyzer_warned.load(Ordering::Relaxed));
         }
         assert!(mock.requests.lock().unwrap().is_empty());
 
@@ -1761,7 +1798,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn remote_failures_attempt_local_analysis_and_preserve_failure_policy() {
+    async fn remote_failures_attempt_local_analysis_and_allow_when_models_fail() {
         use beamline::test_support::server;
         let tmp = tempfile::tempdir().unwrap(); // An empty model directory fails deterministically, offline.
         for (status, response) in [
@@ -1795,14 +1832,94 @@ mod tests {
                     matches!(scanner.analyzer.get(), Some(Err(_))),
                     "local initialization was not attempted"
                 );
-                if policy == ScanPolicy::Strict {
-                    assert!(matches!(verdict, Verdict::Block(BlockReason::ScanError(_))));
-                } else {
-                    assert_eq!(verdict, Verdict::Allow);
-                }
+                assert_eq!(verdict, Verdict::Allow);
+                assert!(scanner.analyzer_warned.load(Ordering::Relaxed));
                 assert_eq!(mock.requests.lock().unwrap().len(), 1);
             }
         }
+    }
+
+    #[tokio::test]
+    async fn analyzer_load_failure_warns_once_allows_requests_and_keeps_bloom_enforced() {
+        let tmp = tempfile::tempdir().unwrap();
+        let bad_body = b"known bad malware bytes";
+        publish_filters(
+            tmp.path(),
+            &[(Tier::Bad, rec(None, Some(sha_of(bad_body))))],
+        );
+        let scanner = test_scanner(
+            None,
+            Some(scan::bloom_repo::test_support::load_from(tmp.path())),
+            tmp.path().join("missing-model"),
+            ScanPolicy::Strict,
+        );
+        assert!(!scanner.analyzer_warned.load(Ordering::Relaxed));
+
+        // Multiple requests needing local analysis all go through under Strict.
+        for i in 0..3 {
+            let body = format!("novel payload number {i}");
+            let verdict = scanner
+                .scan(request(
+                    &format!("https://github.com/org/repo/info/refs?i={i}"),
+                    Disclosure::Nothing,
+                    Anticipated::default(),
+                    body.as_bytes(),
+                ))
+                .await;
+            assert_eq!(verdict, Verdict::Allow);
+            assert!(scanner.analyzer_warned.load(Ordering::Relaxed));
+        }
+
+        // Disk scans likewise allow without blocking.
+        let disk_body = b"disk payload needing local analysis";
+        let path = tmp.path().join("payload.bin");
+        std::fs::write(&path, disk_body).unwrap();
+        let verdict = scanner
+            .scan_disk(DiskScanRequest {
+                url: "https://github.com/org/repo/archive.tar.gz".into(),
+                disclosure: Disclosure::Nothing,
+                early: Anticipated::default(),
+                path,
+                sha256: sha_of(disk_body),
+            })
+            .await;
+        assert_eq!(verdict, Verdict::Allow);
+
+        // Known-bad Bloom hits are still blocked even though the model failed.
+        let verdict = scanner
+            .scan(request(
+                "https://github.com/org/repo/evil.bin",
+                Disclosure::Nothing,
+                Anticipated::default(),
+                bad_body,
+            ))
+            .await;
+        assert_eq!(
+            verdict,
+            Verdict::Block(BlockReason::KnownBad(hex(&sha_of(bad_body))))
+        );
+
+        let summary = scanner.status.as_ref().unwrap().snapshot();
+        assert_eq!(summary.errors_forwarded, 4);
+        assert_eq!(summary.errors_blocked, 0);
+        assert_eq!(summary.hostile_blocked, 1);
+    }
+
+    #[test]
+    fn per_payload_scan_errors_still_obey_policy() {
+        let tmp = tempfile::tempdir().unwrap();
+        let strict = test_scanner(None, None, tmp.path().into(), ScanPolicy::Strict);
+        assert!(matches!(
+            strict.uninspectable("https://x/a.tgz", "unexpected gzip encoding"),
+            Verdict::Block(BlockReason::ScanError(_))
+        ));
+        assert!(!strict.analyzer_warned.load(Ordering::Relaxed));
+
+        let allow_errors = test_scanner(None, None, tmp.path().into(), ScanPolicy::AllowErrors);
+        assert_eq!(
+            allow_errors.uninspectable("https://x/a.tgz", "unexpected gzip encoding"),
+            Verdict::Allow
+        );
     }
 
     #[tokio::test]
@@ -1855,7 +1972,8 @@ mod tests {
         let mock = beamline::test_support::server(vec![]).await;
         let client = || Some(beamline::Client::new(&mock.url, None).unwrap());
 
-        // Unknown to the filters: decided locally, here by failing to.
+        // Unknown to the filters: decided locally, here by failing to load the
+        // model, which warns once and forwards without asking Beamline.
         let scanner = Arc::new(test_scanner(
             client(),
             None,
@@ -1866,7 +1984,9 @@ mod tests {
         let verdict = scanner
             .scan(request(PUBLIC_URL, Disclosure::Nothing, early, body))
             .await;
-        assert!(matches!(verdict, Verdict::Block(BlockReason::ScanError(_))));
+        assert_eq!(verdict, Verdict::Allow);
+        assert!(matches!(scanner.analyzer.get(), Some(Err(_))));
+        assert!(scanner.analyzer_warned.load(Ordering::Relaxed));
 
         // Known bad: blocked without asking Beamline to explain.
         publish_filters(tmp.path(), &[(Tier::Bad, rec(None, Some(sha_of(body))))]);
@@ -2101,6 +2221,8 @@ mod tests {
         );
         stream.write_all(response.as_bytes()).await.unwrap();
         assert_eq!(scan.await.unwrap(), Verdict::Allow);
+        // Beamline settled the download, so no local-model warning was needed.
+        assert!(!scanner.analyzer_warned.load(Ordering::Relaxed));
     }
 
     #[test]

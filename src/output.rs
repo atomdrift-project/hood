@@ -892,6 +892,52 @@ fn human_size(bytes: u64) -> String {
     format!("{}.{} {name}", tenths / 10, tenths % 10)
 }
 
+/// Warning panel: the local scan analyzer (models or rules) failed to load.
+///
+/// Emitted at most once per run, never per request. Downloads that would have
+/// used local analysis are forwarded instead of blocked, while Bloom filters
+/// and Beamline continue to enforce their verdicts.
+pub fn emit_analyzer_unavailable(error: &str) {
+    to_stderr(
+        |w, c| write_analyzer_unavailable_pretty(w, error, c),
+        |w| write_analyzer_unavailable_plain(w, error),
+    );
+}
+
+fn write_analyzer_unavailable_pretty<W: Write>(
+    w: &mut W,
+    error: &str,
+    c: Palette,
+) -> io::Result<Heading> {
+    writeln!(
+        w,
+        "  {}",
+        fg_bold(
+            c.suspicious,
+            "Local scan model unavailable — continuing without local analysis"
+        )
+    )?;
+    writeln!(w)?;
+    writeln!(
+        w,
+        "  {} {}",
+        fg(c.dim, "Error:"),
+        fg(c.text, sanitize(error).as_ref())
+    )?;
+    Ok(Heading {
+        word: "WARNING",
+        color: c.suspicious,
+    })
+}
+
+fn write_analyzer_unavailable_plain<W: Write>(w: &mut W, error: &str) -> io::Result<()> {
+    writeln!(
+        w,
+        "hood warning reason=local-analyzer-unavailable error={}",
+        sanitize(error),
+    )
+}
+
 /// Failsafe panel: scanning was bypassed because the proxy couldn't start.
 /// Only emitted when `HOOD_BYPASS` is set; under strict policy a startup
 /// failure aborts the run before this is ever called.
@@ -1618,6 +1664,33 @@ mod tests {
         assert!(s.contains("HOOD_BYPASS=3"));
         assert!(s.contains("load scan model: not found"));
         assert!(s.contains("Scanner unavailable"));
+    }
+
+    #[test]
+    fn analyzer_unavailable_warns_without_blocking_or_bypass_hint() {
+        let error = "load scan analyzer: parsing config.json: invalid type: null\nforged";
+        let s = framed(200, |w, c| write_analyzer_unavailable_pretty(w, error, c));
+        assert!(s.contains("WARNING"), "{s}");
+        assert!(
+            s.contains("Local scan model unavailable — continuing without local analysis"),
+            "{s}"
+        );
+        assert!(
+            s.contains("  Error: load scan analyzer: parsing config.json: invalid type: null\u{fffd}forged\n"),
+            "{s}"
+        );
+        assert!(!s.contains("HOOD_BYPASS"), "{s}");
+        assert!(!s.contains("BLOCKED"), "{s}");
+        assert!(!s.contains("Scan failed"), "{s}");
+
+        let mut buf = Vec::new();
+        write_analyzer_unavailable_plain(&mut buf, error).unwrap();
+        let line = String::from_utf8(buf).unwrap();
+        assert_eq!(
+            line,
+            "hood warning reason=local-analyzer-unavailable error=load scan analyzer: parsing config.json: invalid type: null\u{fffd}forged\n"
+        );
+        assert_eq!(line.lines().count(), 1);
     }
 
     #[test]

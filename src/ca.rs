@@ -162,8 +162,8 @@ impl Ca {
         let key_der: PrivateKeyDer<'static> =
             PrivatePkcs8KeyDer::from(leaf_key.serialize_der()).into();
 
-        let signing_key =
-            rustls::crypto::ring::sign::any_supported_type(&key_der).context("load signing key")?;
+        let signing_key = rustls::crypto::aws_lc_rs::sign::any_supported_type(&key_der)
+            .context("load signing key")?;
 
         Ok(Arc::new(CertifiedKey::new(
             vec![cert_der, root_der],

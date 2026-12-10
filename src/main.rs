@@ -185,9 +185,9 @@ fn hood_main() -> u8 {
         local: cli.local,
     });
 
-    // Install Ring before rustls needs default crypto. An existing process-wide
+    // Install aws-lc-rs before rustls needs default crypto. An existing process-wide
     // provider is already usable.
-    drop(rustls::crypto::ring::default_provider().install_default());
+    drop(rustls::crypto::aws_lc_rs::default_provider().install_default());
 
     // Hood proxies one command's traffic; scans and model loads run on the
     // blocking pool and rayon, not on async workers. Tokio's default of one

@@ -293,8 +293,11 @@ pub(crate) enum Basis<'a> {
         /// Raw model probability in `[0, 1]`, shown as the risk score.
         probability: f32,
         /// The strictest false-positive level the bytes are flagged hostile
-        /// at; hostile at or below hood's L25, suspicious above it.
+        /// at; hostile at or below the operating cutoff, suspicious above it.
         level: Level,
+        /// The bundle's recommended cutoff, which calibrates `level`'s
+        /// confidence; `None` for a bundle that names none.
+        default_fpr: Option<u16>,
         /// Top traits, strongest first.
         traits: &'a [TopFinding],
         /// Top SHAP-ranked model features.
@@ -500,18 +503,20 @@ impl Panel<'_> {
 
     /// How sure the headline is, `60% confidence`: the level local
     /// analysis placed the bytes at, read as the confidence prism and atomscan
-    /// show for it. 60% and up is hostile at hood's L25, 30% to 60%
-    /// suspicious. The raw model score is left to the log line: it means
-    /// different things on different routes, the level does not.
+    /// show for it, calibrated against the bundle's recommended cutoff (scan's
+    /// default for a bundle that names none). The raw model score is left to the log
+    /// line: it means different things on different routes, the level does
+    /// not.
     fn confidence(&self) -> Option<String> {
         let Basis::Local {
             level: level @ Level::At(_),
+            default_fpr,
             ..
         } = self.basis
         else {
             return None;
         };
-        let percent = scan::engine::level_confidence(level)?;
+        let percent = scan::engine::level_confidence_for(level, default_fpr)?;
         Some(format!("{percent}% confidence"))
     }
 }
@@ -1137,6 +1142,7 @@ mod tests {
             basis: Basis::Local {
                 probability: 0.7,
                 level: Level::At(10),
+                default_fpr: None,
                 traits,
                 reasons: &[],
             },
@@ -1198,7 +1204,7 @@ mod tests {
         let s = pretty(&p);
         assert!(s.contains("── Atomdrift Hood · BLOCKED ──"), "{s}");
         assert!(
-            s.contains("  Likely malware (70% confidence), found by local analysis\n"),
+            s.contains("  Likely malware (99% confidence), found by local analysis\n"),
             "{s}"
         );
         // The command names what was fetched; the redirect target is noise.
@@ -1371,7 +1377,7 @@ mod tests {
         let s = pretty(&p);
         assert!(
             s.contains(
-                "  Likely malware (70% confidence), found by local analysis and threat feeds\n"
+                "  Likely malware (99% confidence), found by local analysis and threat feeds\n"
             ),
             "{s}"
         );
@@ -1450,7 +1456,7 @@ mod tests {
             let s = pretty(&p);
             assert!(
                 s.contains(&format!(
-                    "  Likely malware (70% confidence), found by local analysis and {origin}\n"
+                    "  Likely malware (99% confidence), found by local analysis and {origin}\n"
                 )),
                 "{s}"
             );
@@ -1516,6 +1522,7 @@ mod tests {
             basis: Basis::Local {
                 probability: 0.7,
                 level: Level::At(10),
+                default_fpr: None,
                 traits: &traits,
                 reasons: &reasons,
             },
@@ -1601,25 +1608,43 @@ mod tests {
         }
     }
 
-    /// The level is what hood's L25 was compared against, so its confidence
-    /// is what tells a suspicious verdict from a hostile one; with no level
-    /// there is nothing to show, and the raw score stays out of the panel.
+    /// The level is what the operating cutoff was compared against, so its
+    /// confidence, read against the bundle's recommended cutoff, is what tells
+    /// a suspicious verdict from a hostile one; with no level there is
+    /// nothing to show, and the raw score stays out of the panel.
     #[test]
     fn headline_names_the_confidence() {
-        for (classification, level, expected) in [
+        for (classification, level, default_fpr, expected) in [
+            // A bundle that recommends L6000.
+            (
+                Classification::Hostile,
+                Level::At(3000),
+                Some(6000),
+                "  Likely malware (82% confidence), found by local analysis\n",
+            ),
+            (
+                Classification::Suspicious,
+                Level::At(12000),
+                Some(6000),
+                "  Possible malware (37% confidence), found by local analysis\n",
+            ),
+            // A bundle that names no cutoff reads against scan's default.
             (
                 Classification::Suspicious,
                 Level::At(500),
-                "  Possible malware (40% confidence), found by local analysis\n",
+                None,
+                "  Possible malware (82% confidence), found by local analysis\n",
             ),
             (
                 Classification::Hostile,
                 Level::At(0),
+                None,
                 "  Likely malware (99% confidence), found by local analysis\n",
             ),
             (
                 Classification::Hostile,
                 Level::Manual,
+                Some(6000),
                 "  Likely malware, found by local analysis\n",
             ),
         ] {
@@ -1627,6 +1652,7 @@ mod tests {
                 basis: Basis::Local {
                     probability: 0.41,
                     level,
+                    default_fpr,
                     traits: &[],
                     reasons: &[],
                 },

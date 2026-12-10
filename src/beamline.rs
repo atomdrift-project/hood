@@ -13,7 +13,6 @@ use tokio::sync::Semaphore;
 use url::Url;
 
 pub(crate) const FOLLOW: &str = "references";
-pub(crate) const BUDGET: &str = "25";
 
 const MAX_LINE: usize = 64 * 1024;
 const IDLE_TIMEOUT: Duration = Duration::from_secs(30);
@@ -444,8 +443,7 @@ impl Client {
         url.set_path(path);
         url.query_pairs_mut()
             .append_pair(key, value)
-            .append_pair("follow", FOLLOW)
-            .append_pair("false_positive_budget", BUDGET);
+            .append_pair("follow", FOLLOW);
         let http = self.http().await?;
         let request = if analyze {
             http.post(url)
@@ -820,7 +818,8 @@ mod tests {
         let request = &requests[0];
         assert!(request.starts_with("POST /v1/analyze?"));
         assert!(request.contains("purl=pkg%3Anpm%2Fdemo%401.2.3"));
-        assert!(request.contains("false_positive_budget=25"));
+        // Beamline grades at its own recommended cutoff.
+        assert!(!request.contains("false_positive_budget"));
         assert!(request.contains("authorization: Bearer test-beamline-token"));
         assert!(!request.contains("?url="));
         assert!(!request.contains("&url="));

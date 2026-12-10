@@ -26,13 +26,6 @@ use crate::beamline;
 use crate::output::{Disposition, ShownUrl};
 use crate::verdict_cache::VerdictCache;
 
-// `Analyzer::load` classifies at scan's default severity; hood's verdicts,
-// panels and Beamline budget are all calibrated for L25.
-const _: () = assert!(
-    scan::model::DEFAULT_SEVERITY_LEVEL == 25,
-    "scan's default severity changed from L25"
-);
-
 /// How long a Bloom known-bad block waits for Beamline's explanation.
 const KNOWN_BAD_DETAILS_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -828,6 +821,7 @@ impl AtomScanner {
             basis: crate::output::Basis::Local {
                 probability: result.probability,
                 level: result.level,
+                default_fpr: result.fpr_policy.map(|policy| policy.default_fpr),
                 traits: &result.top_findings,
                 reasons,
             },

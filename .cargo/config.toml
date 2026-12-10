@@ -4,3 +4,10 @@
 # OmniOS build alike.
 [target.x86_64-unknown-illumos]
 rustflags = ["-C", "link-arg=-lstdc++"]
+
+# aws-lc seeds its RNG from CPU-jitter entropy by default, which costs about
+# 20 ms on the first random draw in every process: a third of a short hood
+# run. Seed from the OS instead, as ring did. `cargo install` ignores this
+# file, so such builds keep the jitter source and its cost.
+[env]
+AWS_LC_SYS_NO_JITTER_ENTROPY = "1"

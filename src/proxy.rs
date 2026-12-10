@@ -312,7 +312,7 @@ impl Proxy {
         // must not be derived from the CA certificate, which is deliberately
         // shared with the child process and is not secret key material.
         let mut random = [0_u8; 16];
-        rustls::crypto::ring::default_provider()
+        rustls::crypto::aws_lc_rs::default_provider()
             .secure_random
             .fill(&mut random)
             .map_err(|error| anyhow!("generate Go bridge route token: {error:?}"))?;
@@ -1846,7 +1846,7 @@ mod tests {
     /// returns; a stop issued then must still end it.
     #[tokio::test]
     async fn stop_before_the_accept_loop_runs_still_stops() {
-        drop(rustls::crypto::ring::default_provider().install_default());
+        drop(rustls::crypto::aws_lc_rs::default_provider().install_default());
         let proxy = Proxy::new(Arc::new(crate::scanner::AllowAll), Config::default()).unwrap();
         let handle = proxy.spawn().await.unwrap();
         tokio::time::timeout(Duration::from_secs(5), handle.stop())

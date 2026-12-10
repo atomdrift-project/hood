@@ -326,7 +326,7 @@ impl TestOrigin {
         use rcgen::{CertificateParams, Issuer, KeyPair};
         use rustls::pki_types::PrivatePkcs8KeyDer;
 
-        drop(rustls::crypto::ring::default_provider().install_default());
+        drop(rustls::crypto::aws_lc_rs::default_provider().install_default());
         let root_key = KeyPair::generate()?;
         let mut root = CertificateParams::default();
         root.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);

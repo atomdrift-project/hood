@@ -33,13 +33,7 @@ impl Cache {
     pub(crate) fn new(mut root: PathBuf, base: &str, token: Option<&str>) -> Self {
         // Keep different endpoints, credentials, and assessment policies isolated.
         // Neither credentials nor PURLs appear in paths or stored cache metadata.
-        let scope = serde_json::json!([
-            base,
-            token,
-            crate::beamline::FOLLOW,
-            crate::beamline::BUDGET
-        ])
-        .to_string();
+        let scope = serde_json::json!([base, token, crate::beamline::FOLLOW]).to_string();
         let digest: [u8; 32] = Sha256::digest(scope.as_bytes()).into();
         let namespace = crate::scanner::hex(&digest);
         root.push(namespace);

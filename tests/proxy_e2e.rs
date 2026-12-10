@@ -227,7 +227,7 @@ fn client_with_proxy(proxy_addr: SocketAddr, hood_ca_pem: &str) -> reqwest::Clie
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn plaintext_http_round_trip_with_allow_all() -> Result<()> {
-    drop(rustls::crypto::ring::default_provider().install_default());
+    drop(rustls::crypto::aws_lc_rs::default_provider().install_default());
 
     let origin_addr = start_http_origin().await?;
     let scanner: Arc<dyn Scanner> = Arc::new(AllowAll);
@@ -249,7 +249,7 @@ async fn plaintext_http_round_trip_with_allow_all() -> Result<()> {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn https_mitm_round_trip_with_allow_all() -> Result<()> {
-    drop(rustls::crypto::ring::default_provider().install_default());
+    drop(rustls::crypto::aws_lc_rs::default_provider().install_default());
 
     let (origin_addr, origin_ca_pem) = start_https_origin().await?;
     let scanner: Arc<dyn Scanner> = Arc::new(AllowAll);
@@ -275,7 +275,7 @@ async fn https_mitm_round_trip_with_allow_all() -> Result<()> {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn go_loopback_bridge_verifies_https_and_contains_redirects() -> Result<()> {
-    drop(rustls::crypto::ring::default_provider().install_default());
+    drop(rustls::crypto::aws_lc_rs::default_provider().install_default());
 
     let (origin_addr, origin_ca_pem) = start_https_origin().await?;
     let scanner: Arc<dyn Scanner> = Arc::new(AllowAll);
@@ -329,7 +329,7 @@ fn absolute_get(authority: &str) -> String {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn zig_mode_refuses_zig_tunnels_and_verifies_upstream() -> Result<()> {
-    drop(rustls::crypto::ring::default_provider().install_default());
+    drop(rustls::crypto::aws_lc_rs::default_provider().install_default());
 
     let (origin_addr, origin_ca_pem) = start_https_origin().await?;
     let scanner: Arc<dyn Scanner> = Arc::new(AllowAll);
@@ -365,7 +365,7 @@ async fn zig_mode_refuses_zig_tunnels_and_verifies_upstream() -> Result<()> {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn zig_mode_keeps_mitm_for_other_clients() -> Result<()> {
-    drop(rustls::crypto::ring::default_provider().install_default());
+    drop(rustls::crypto::aws_lc_rs::default_provider().install_default());
 
     // `zig build` steps may run curl, git, or other CA-trusting clients.
     // Their tunnels must still be intercepted and scanned, not refused.
@@ -388,7 +388,7 @@ async fn zig_mode_keeps_mitm_for_other_clients() -> Result<()> {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn absolute_https_requires_opt_in_and_a_trusted_upstream() -> Result<()> {
-    drop(rustls::crypto::ring::default_provider().install_default());
+    drop(rustls::crypto::aws_lc_rs::default_provider().install_default());
 
     let (origin_addr, origin_ca_pem) = start_https_origin().await?;
     let authority = format!("localhost:{}", origin_addr.port());
@@ -413,7 +413,7 @@ async fn absolute_https_requires_opt_in_and_a_trusted_upstream() -> Result<()> {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn plaintext_http_inside_connect_tunnel_is_forwarded_and_scanned() -> Result<()> {
-    drop(rustls::crypto::ring::default_provider().install_default());
+    drop(rustls::crypto::aws_lc_rs::default_provider().install_default());
 
     // pnpm and Zig tunnel `http://` requests through CONNECT without TLS.
     let origin_addr = start_http_origin().await?;
@@ -446,7 +446,7 @@ async fn plaintext_http_inside_connect_tunnel_is_forwarded_and_scanned() -> Resu
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn large_body_spills_to_disk_and_forwards_intact() -> Result<()> {
-    drop(rustls::crypto::ring::default_provider().install_default());
+    drop(rustls::crypto::aws_lc_rs::default_provider().install_default());
 
     let origin_addr = start_http_origin().await?;
     let scanner: Arc<dyn Scanner> = Arc::new(AllowAll);
@@ -471,7 +471,7 @@ async fn large_body_spills_to_disk_and_forwards_intact() -> Result<()> {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn oversized_body_follows_the_scanners_limit_decision() -> Result<()> {
-    drop(rustls::crypto::ring::default_provider().install_default());
+    drop(rustls::crypto::aws_lc_rs::default_provider().install_default());
 
     let origin_addr = start_http_origin().await?;
     let scanner: Arc<dyn Scanner> = Arc::new(BlockAll);
@@ -493,7 +493,7 @@ async fn oversized_body_follows_the_scanners_limit_decision() -> Result<()> {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn head_request_is_forwarded_without_scanning() -> Result<()> {
-    drop(rustls::crypto::ring::default_provider().install_default());
+    drop(rustls::crypto::aws_lc_rs::default_provider().install_default());
 
     // A HEAD reply carries no body. With BlockAll — which blocks anything it
     // scans — a HEAD that comes back forwarded proves the scanner was never
@@ -522,7 +522,7 @@ async fn head_request_is_forwarded_without_scanning() -> Result<()> {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_body_too_short_to_hold_a_payload_is_forwarded_unassessed() -> Result<()> {
-    drop(rustls::crypto::ring::default_provider().install_default());
+    drop(rustls::crypto::aws_lc_rs::default_provider().install_default());
 
     // BlockAll blocks whatever it is shown, so a 200 proves it was not asked.
     let origin_addr = start_http_origin().await?;
@@ -553,7 +553,7 @@ async fn a_body_too_short_to_hold_a_payload_is_forwarded_unassessed() -> Result<
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn block_returns_451() -> Result<()> {
-    drop(rustls::crypto::ring::default_provider().install_default());
+    drop(rustls::crypto::aws_lc_rs::default_provider().install_default());
 
     let origin_addr = start_http_origin().await?;
     let scanner: Arc<dyn Scanner> = Arc::new(BlockAll);
@@ -607,7 +607,7 @@ impl Scanner for Provenance {
 async fn the_scanner_hears_of_a_download_when_it_is_requested_and_what_it_may_disclose()
 -> Result<()> {
     use Disclosure::{Coordinate, Digest, Nothing};
-    drop(rustls::crypto::ring::default_provider().install_default());
+    drop(rustls::crypto::aws_lc_rs::default_provider().install_default());
 
     let origin_addr = start_http_origin().await?;
     let scanner = Arc::new(Provenance::default());
@@ -707,7 +707,7 @@ fn chunked_big_response() -> Vec<u8> {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn undeclared_oversized_body_streams_through_intact_when_allowed() -> Result<()> {
-    drop(rustls::crypto::ring::default_provider().install_default());
+    drop(rustls::crypto::aws_lc_rs::default_provider().install_default());
 
     // Past the 16 KiB scan limit hood stops spilling and streams the rest
     // straight from upstream; the client must still get every byte, in order.
@@ -731,7 +731,7 @@ async fn undeclared_oversized_body_streams_through_intact_when_allowed() -> Resu
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn undeclared_oversized_body_follows_the_scanner_decision() -> Result<()> {
-    drop(rustls::crypto::ring::default_provider().install_default());
+    drop(rustls::crypto::aws_lc_rs::default_provider().install_default());
 
     let origin_addr = start_raw_origin(chunked_big_response()).await?;
     let cfg = Config::default().with_scan_limits(4096, 16 * 1024)?;
@@ -752,7 +752,7 @@ async fn undeclared_oversized_body_follows_the_scanner_decision() -> Result<()> 
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn encoded_response_cannot_pass_as_inspected() -> Result<()> {
-    drop(rustls::crypto::ring::default_provider().install_default());
+    drop(rustls::crypto::aws_lc_rs::default_provider().install_default());
 
     // hood asked for `identity`; a server that compresses anyway would have
     // the scanner read compressed bytes while a decoding client runs the
@@ -790,7 +790,7 @@ async fn ipv6_loopback() -> bool {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn ipv6_literal_origin_round_trips_over_http() -> Result<()> {
-    drop(rustls::crypto::ring::default_provider().install_default());
+    drop(rustls::crypto::aws_lc_rs::default_provider().install_default());
     if !ipv6_loopback().await {
         return Ok(());
     }
@@ -814,7 +814,7 @@ async fn ipv6_literal_origin_round_trips_over_http() -> Result<()> {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn ipv6_literal_origin_round_trips_over_https_without_sni() -> Result<()> {
-    drop(rustls::crypto::ring::default_provider().install_default());
+    drop(rustls::crypto::aws_lc_rs::default_provider().install_default());
     if !ipv6_loopback().await {
         return Ok(());
     }
@@ -927,7 +927,7 @@ async fn brew_request(
     scanner: Arc<dyn Scanner>,
     agent: &str,
 ) -> Result<(hood::proxy::Handle, reqwest::RequestBuilder)> {
-    drop(rustls::crypto::ring::default_provider().install_default());
+    drop(rustls::crypto::aws_lc_rs::default_provider().install_default());
     let origin_addr = start_http_origin().await?;
     let proxy = Proxy::new(scanner, Config::default().with_brew_clients(true))?;
     let hood_ca = proxy.ca_pem().to_owned();
@@ -1033,7 +1033,7 @@ async fn start_range_echo_origin() -> Result<SocketAddr> {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn homebrew_curl_is_never_offered_a_resume() -> Result<()> {
-    drop(rustls::crypto::ring::default_provider().install_default());
+    drop(rustls::crypto::aws_lc_rs::default_provider().install_default());
 
     let origin_addr = start_range_echo_origin().await?;
     let scanner: Arc<dyn Scanner> = Arc::new(AllowAll);
@@ -1112,7 +1112,7 @@ async fn fetch_through_tunnel(
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn brew_mode_relays_git_tunnels_without_interception() -> Result<()> {
-    drop(rustls::crypto::ring::default_provider().install_default());
+    drop(rustls::crypto::aws_lc_rs::default_provider().install_default());
 
     let (origin_addr, origin_ca_pem) = start_https_origin().await?;
     let authority = format!("localhost:{}", origin_addr.port());
@@ -1197,7 +1197,7 @@ fn declared_response(body: &[u8]) -> Vec<u8> {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn oversized_model_is_judged_by_its_header() -> Result<()> {
-    drop(rustls::crypto::ring::default_provider().install_default());
+    drop(rustls::crypto::aws_lc_rs::default_provider().install_default());
 
     // A model past the inspection limit is not forwarded unscanned: its head
     // is held and scanned, and a hostile header withholds it.
@@ -1222,7 +1222,7 @@ async fn oversized_model_is_judged_by_its_header() -> Result<()> {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn declared_oversized_body_streams_through_intact_when_allowed() -> Result<()> {
-    drop(rustls::crypto::ring::default_provider().install_default());
+    drop(rustls::crypto::aws_lc_rs::default_provider().install_default());
 
     // Not a model: its held head and the rest still reach the client whole.
     let origin_addr = start_raw_origin(declared_response(&big_payload())).await?;

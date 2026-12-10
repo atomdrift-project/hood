@@ -309,7 +309,7 @@ dependencies = [
 [[package]]
 name = "atomdrift-scan"
 version = "3.0.0-rc.3"
-source = "git+https://github.com/atomdrift-project/scan.git#7fbd90d56fbcdf5e8ad0afebc9a076d9abe6671c"
+source = "git+https://github.com/atomdrift-project/scan.git#f6b9b038d687c4977923304fb1a4c3e4bdd761ae"
 dependencies = [
  "anyhow",
  "axum",

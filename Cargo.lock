@@ -166,7 +166,7 @@ version = "1.1.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "76a5cf9d05ffa9c878c447b33b069605e890ebcd36d2761f86367873c2ecaa7f"
 dependencies = [
- "windows-sys 0.101.0",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -177,7 +177,7 @@ checksum = "2c2d00c1b2d84cef823d89d4da02ad8ff1e76c969e029da990b40f16dc834221"
 dependencies = [
  "anstyle",
  "once_cell_polyfill",
- "windows-sys 0.101.0",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -882,7 +882,7 @@ checksum = "e0921b3876b3a1df8a1c9f912e7f94342458022c2e84288015893d83c4d62a79"
 [[package]]
 name = "cleave"
 version = "3.3.0"
-source = "git+https://github.com/atomdrift-project/cleave.git#645f343713113d8cda50ccf5b69eedf72d425a68"
+source = "git+https://github.com/atomdrift-project/cleave.git#d669f680adbe93d96b16a69edd836afbb4087604"
 dependencies = [
  "aho-corasick",
  "anyhow",
@@ -956,14 +956,14 @@ dependencies = [
  "xz2",
  "yara-classify",
  "yara-x",
- "zip 9.9.0",
+ "zip",
  "zstd 0.14.5",
 ]
 
 [[package]]
 name = "cleave-macros"
 version = "0.1.0"
-source = "git+https://github.com/atomdrift-project/cleave.git#645f343713113d8cda50ccf5b69eedf72d425a68"
+source = "git+https://github.com/atomdrift-project/cleave.git#d669f680adbe93d96b16a69edd836afbb4087604"
 dependencies = [
  "proc-macro-crate",
  "proc-macro2",
@@ -1625,7 +1625,7 @@ dependencies = [
  "libc",
  "option-ext",
  "redox_users",
- "windows-sys 0.101.0",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -1926,7 +1926,7 @@ dependencies = [
  "tree-sitter-zig",
  "ts-parser-perl",
  "x509-cert",
- "zip 9.9.0",
+ "zip",
  "zstd 0.14.5",
 ]
 
@@ -1999,7 +1999,7 @@ dependencies = [
  "tracing",
  "url",
  "xz2",
- "zip 9.9.0",
+ "zip",
  "zstd 0.14.5",
 ]
 
@@ -2377,7 +2377,7 @@ dependencies = [
  "bytes",
  "clap",
  "cleave",
- "dirs 6.0.0",
+ "dirs 7.0.0",
  "flate2",
  "fletch",
  "futures-util",
@@ -2405,7 +2405,7 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "url",
- "zip 8.6.0",
+ "zip",
 ]
 
 [[package]]
@@ -3192,7 +3192,7 @@ dependencies = [
 [[package]]
 name = "lzx"
 version = "0.1.0"
-source = "git+https://github.com/atomdrift-project/cleave.git#645f343713113d8cda50ccf5b69eedf72d425a68"
+source = "git+https://github.com/atomdrift-project/cleave.git#d669f680adbe93d96b16a69edd836afbb4087604"
 
 [[package]]
 name = "lzxd"
@@ -5390,7 +5390,7 @@ dependencies = [
 [[package]]
 name = "sysmem"
 version = "0.1.0"
-source = "git+https://github.com/atomdrift-project/cleave.git#645f343713113d8cda50ccf5b69eedf72d425a68"
+source = "git+https://github.com/atomdrift-project/cleave.git#d669f680adbe93d96b16a69edd836afbb4087604"
 
 [[package]]
 name = "tap"
@@ -6251,12 +6251,6 @@ name = "twox-hash"
 version = "2.1.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "86a801b3cea342a06d468c8710662aa29e5e05e4f5c0d62f00bbb7f2ad7941c2"
-
-[[package]]
-name = "typed-path"
-version = "0.12.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "54ec2755506471f54baf5e4bb5499d8e510cc1caf271270e778a736bd2d7336c"
 
 [[package]]
 name = "typed-path"
@@ -7248,7 +7242,7 @@ checksum = "cfe53a6657fd280eaa890a3bc59152892ffa3e30101319d168b781ed6529b049"
 [[package]]
 name = "yara-classify"
 version = "0.1.0"
-source = "git+https://github.com/atomdrift-project/cleave.git#645f343713113d8cda50ccf5b69eedf72d425a68"
+source = "git+https://github.com/atomdrift-project/cleave.git#d669f680adbe93d96b16a69edd836afbb4087604"
 
 [[package]]
 name = "yara-x"
@@ -7317,7 +7311,7 @@ dependencies = [
  "yara-x-macros",
  "yara-x-parser",
  "yara-x-proto",
- "zip 9.9.0",
+ "zip",
 ]
 
 [[package]]
@@ -7493,18 +7487,6 @@ dependencies = [
 
 [[package]]
 name = "zip"
-version = "8.6.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2d04a6b5381502aa6087c94c669499eb1602eb9c5e8198e534de571f7154809b"
-dependencies = [
- "crc32fast",
- "indexmap",
- "memchr",
- "typed-path 0.12.4",
-]
-
-[[package]]
-name = "zip"
 version = "9.9.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "07db37dec4a7c468df4723fba4cadb4822d1d0f10dbea367100b6a6881b2a9c9"
@@ -7526,7 +7508,7 @@ dependencies = [
  "ppmd-rust",
  "sha1 0.11.0",
  "time",
- "typed-path 0.13.0",
+ "typed-path",
  "windows-sys 0.61.2",
  "zeroize",
  "zopfli",

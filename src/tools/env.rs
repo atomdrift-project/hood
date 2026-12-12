@@ -3,7 +3,6 @@
 
 use std::collections::BTreeMap;
 use std::ffi::{OsStr, OsString};
-use std::io::Write;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 
@@ -286,9 +285,10 @@ impl ChildEnv {
     /// hood's certificate. pacman's `XferCommand` hands each download to a
     /// command instead; the copy sets it to the real `curl`, given the proxy
     /// and CA by a config file rather than the environment, which `sudo` may
-    /// strip. pacman runs that command itself, as root, outside the
-    /// `DownloadUser` sandbox. An `XferCommand` of the user's own comes later
-    /// in the copy and so still wins.
+    /// strip. pacman 7 runs that command as its `DownloadUser` (`alpm`), so
+    /// those files are readable by every user (see `write_shared`). An
+    /// `XferCommand` of the user's own comes later in the copy and so still
+    /// wins.
     ///
     /// The arguments come back untouched when pacman reads its config inside
     /// a `--sysroot`, when the config cannot be read (pacman reports that
@@ -442,40 +442,57 @@ fn brew_curlrc(proxy_url: &str, ca_pem_path: &Path, user_curlrc: Option<&OsStr>)
     out
 }
 
+/// Write a file every user may read. A child can run as another user than
+/// hood: pacman 7 runs its `XferCommand` as its `DownloadUser` (`alpm`),
+/// with no capabilities, so the curl it starts must be able to read the CA and
+/// curl config of a root hood. Nothing here is secret: the CA file holds the
+/// certificate alone, its key never leaves hood's memory. The mode is set
+/// after writing because creation honors the umask, and a strict one would
+/// lock that user out again.
+fn write_shared(path: &Path, contents: &[u8]) -> std::io::Result<()> {
+    std::fs::write(path, contents)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o644))?;
+    }
+    Ok(())
+}
+
 /// Build a child environment whose owner keeps its temporary CA file alive.
+///
+/// The directory and its files are readable by every user, for children
+/// that drop to another user (see [`write_shared`]); only their owner can
+/// change them.
 ///
 /// # Errors
 ///
-/// Returns an error if the CA file or Homebrew's curl config cannot be
-/// created, secured, or written.
+/// Returns an error if the CA file or a curl config cannot be created or
+/// written.
 pub fn prepare_child_env(proxy_addr: SocketAddr, ca_pem: &str) -> Result<PreparedChildEnv> {
     let dir = tempfile::Builder::new()
         .prefix("hood-ca-")
         .tempdir()
         .context("create CA tempdir")?;
-    let pem_path = dir.path().join("hood-ca.pem");
-    let mut f = std::fs::File::create(&pem_path).context("create CA pem")?;
-    f.write_all(ca_pem.as_bytes()).context("write CA pem")?;
-    f.flush().context("flush CA pem")?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        let mut perms = f.metadata().context("stat CA pem")?.permissions();
-        perms.set_mode(0o600);
-        std::fs::set_permissions(&pem_path, perms).context("chmod CA pem")?;
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o755))
+            .context("chmod CA tempdir")?;
     }
-    drop(f);
+    let pem_path = dir.path().join("hood-ca.pem");
+    write_shared(&pem_path, ca_pem.as_bytes()).context("write CA pem")?;
 
     let proxy_url = format!("http://{proxy_addr}");
     let brew_curlrc_path = dir.path().join("brew-curlrc");
     let user_curlrc = std::env::var_os("HOMEBREW_CURLRC");
-    std::fs::write(
+    write_shared(
         &brew_curlrc_path,
-        brew_curlrc(&proxy_url, &pem_path, user_curlrc.as_deref()),
+        &brew_curlrc(&proxy_url, &pem_path, user_curlrc.as_deref()),
     )
     .context("write Homebrew curl config")?;
     let curlrc_path = dir.path().join("curlrc");
-    std::fs::write(&curlrc_path, brew_curlrc(&proxy_url, &pem_path, None))
+    write_shared(&curlrc_path, &brew_curlrc(&proxy_url, &pem_path, None))
         .context("write curl config")?;
     Ok(PreparedChildEnv {
         env: ChildEnv {
@@ -504,6 +521,22 @@ mod tests {
             dir: PathBuf::from("/tmp"),
             go: None,
         }
+    }
+
+    /// pacman 7 runs `XferCommand` as `alpm`, which must reach the CA and
+    /// curl config of a root hood, whatever the umask.
+    #[cfg(unix)]
+    #[test]
+    fn child_trust_files_are_readable_by_other_users() {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = |path: &Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
+        let prepared = prepare_child_env("127.0.0.1:1".parse().unwrap(), "PEM").unwrap();
+        let env = &prepared.env;
+        assert_eq!(mode(&env.dir), 0o755);
+        for file in [&env.ca_pem_path, &env.curlrc_path, &env.brew_curlrc_path] {
+            assert_eq!(mode(file), 0o644, "{}", file.display());
+        }
+        assert_eq!(std::fs::read_to_string(&env.ca_pem_path).unwrap(), "PEM");
     }
 
     #[test]

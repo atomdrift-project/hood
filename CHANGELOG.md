@@ -2,28 +2,33 @@
 
 All notable changes to hood. Versions follow [semantic versioning](https://semver.org/spec/v2.0.0.html).
 
-## 0.3.1 (unreleased)
+## 0.9.0 (2026-12-15)
 
 ### Features
 
-- State each verdict in one plain sentence, without bullet separators or the opaque level tag.
-- Make the report link a clickable, underlined hyperlink in terminals that support OSC 8.
-- Guard PowerShell on Windows: `hood install` has your profiles check a pasted launch command and every `Invoke-Expression` script with the new `hood check`. See POWERSHELL.md for its gaps.
+- Add `hood check` and a Windows PowerShell guard to inspect pasted launch commands and Invoke-Expression scripts locally.
+- Add `hood rules` to update, list, and inspect installed rules without guessing what the scanner loaded.
+- Raise the scan ceiling for curl, wget, and `hood exec` to 32 GiB so local models get inspected.
+- Inspect the first 64 MiB of oversized GGUF models for hostile chat templates instead of blindly forwarding them.
+- Print verdicts as one plain sentence calibrated to each bundle's cutoff, dropping hardcoded `L25` thresholds and opaque tags.
+- Emit clickable OSC 8 rescan links on their own line so 80-column terminals stop mangling them.
+- Breaking: drop 32-bit ARM builds because `stng` refuses to compile on anything narrower than 64 bits.
 
 ### Fixes
 
-- Fix pacman downloads failing with "self-signed certificate in certificate chain": libcurl ignores `CURL_CA_BUNDLE` and `SSL_CERT_FILE`, so pacman now downloads with curl through an `XferCommand` in a copy of its config. Downloads run one at a time.
-- Fix dnf and yum downloads failing on Hood's certificate the same way: Hood now passes its CA as every repository's `sslcacert`.
-- Breaking: stop proxying zypper, whose HTTPS downloads failed on Hood's certificate: libzypp trusts only the system's. It runs untouched, with a warning that its downloads are not scanned.
-- Print the report link on its own line without its scheme, so an 80-column terminal stops wrapping it.
-- Use jemalloc, the allocator the scanner is tuned for, instead of the system's; local scans start faster, most of all on musl systems such as Alpine.
-- Inspect curl, wget and `hood exec` downloads up to 32 GiB instead of 1 GiB, so local model files such as GGUF weights are scanned rather than forwarded unscanned.
-- Judge a GGUF model too large to inspect whole by its first 64 MiB, where its chat template and metadata live, instead of forwarding it unscanned.
-- Never spill a download past the temp volume's free space (less 1 GiB): one that would not fit is forwarded unscanned with a warning, as an oversized one is, instead of filling the disk and blocking on the write error.
+- Work around libcurl ignoring CA variables in `pacman` by using a curl XferCommand readable by pacman 7.
+- Work around librepo's broken CA handling in dnf and yum by passing Hood's certificate via `sslcacert`.
+- Breaking: stop proxying `zypper` because libzypp refuses non-system CAs, running it untouched with a warning.
+- Cap download spills at free space minus 1 GiB instead of filling the temp volume and failing.
+- Warn once and skip local analysis when models fail to load rather than blocking every download.
+- Double cloud analysis and lookup timeouts so slow Go module scans stop giving up early.
+- Keep query strings in displayed URLs while still stripping userinfo credentials, so signed downloads stay recognizable.
+- Shut up benign client disconnects and noisy analyzer warnings that kept wrecking the terminal progress line.
 
-### Platforms
+### Optimizations
 
-- Breaking: drop the 32-bit ARM builds (ARMv6 and ARMv7 musl); the string extractor now requires a 64-bit target.
+- Use `jemalloc` on non-BSD Unix builds, drastically speeding up local scan startup on musl systems like Alpine.
+- Switch TLS crypto to `aws-lc-rs` with OS entropy, killing a useless 20 ms CPU-jitter stall at startup.
 
 ## 0.3.0 (2026-11-29)
 

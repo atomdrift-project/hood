@@ -29,9 +29,10 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 /// The whole budget for a package analysis, and for a hash lookup. An
 /// analysis begins with its download, so most of it is spent while bytes
 /// still arrive; a lookup begins once they have, while the tool waiting on
-/// hood sees silence: pacman gives up after 10 s, pip after 15 s.
-const ANALYSIS_TIMEOUT: Duration = Duration::from_secs(8);
-const LOOKUP_TIMEOUT: Duration = Duration::from_secs(5);
+/// hood sees silence. Go modules take 10-15 s to analyze on a loaded worker,
+/// so the budget is doubled to 16 s; no budget here may pass 20 s.
+const ANALYSIS_TIMEOUT: Duration = Duration::from_secs(16);
+const LOOKUP_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// A measured assessment. Unrecognized statuses/severities never authorize release.
 #[derive(Debug, Clone, Deserialize, Serialize)]

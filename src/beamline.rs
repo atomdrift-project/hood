@@ -288,21 +288,28 @@ impl Client {
                 std::thread::Builder::new()
                     .name("hood-beamline-tls".to_owned())
                     .spawn(move || {
-                        let builder = reqwest::Client::builder()
-                            .no_proxy()
-                            .redirect(reqwest::redirect::Policy::none())
-                            .connect_timeout(CONNECT_TIMEOUT);
-                        // A plain-HTTP endpoint (loopback only) needs no roots.
-                        let builder = if https {
-                            let mut tls = rustls::ClientConfig::builder()
+                        let build = || -> Result<reqwest::Client> {
+                            let builder = reqwest::Client::builder()
+                                .no_proxy()
+                                .redirect(reqwest::redirect::Policy::none())
+                                .connect_timeout(CONNECT_TIMEOUT);
+                            // A plain-HTTP endpoint (loopback only) needs no roots.
+                            let builder = if https {
+                                let mut tls = rustls::ClientConfig::builder_with_provider(
+                                    crate::proxy::crypto_provider(),
+                                )
+                                .with_safe_default_protocol_versions()
+                                .context("configure Beamline TLS")?
                                 .with_root_certificates(crate::proxy::native_roots().clone())
                                 .with_no_client_auth();
-                            tls.alpn_protocols = vec![b"http/1.1".to_vec()];
-                            builder.use_preconfigured_tls(tls)
-                        } else {
-                            builder.tls_built_in_native_certs(false)
+                                tls.alpn_protocols = vec![b"http/1.1".to_vec()];
+                                builder.use_preconfigured_tls(tls)
+                            } else {
+                                builder.tls_built_in_native_certs(false)
+                            };
+                            builder.build().context("build Beamline client")
                         };
-                        drop(tx.send(builder.build().context("build Beamline client")));
+                        drop(tx.send(build()));
                     })
                     .context("spawn Beamline client builder")?;
                 rx.await.context("Beamline client builder exited")?

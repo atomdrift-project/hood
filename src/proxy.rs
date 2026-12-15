@@ -10,7 +10,7 @@
 //!
 //! - `CONNECT host:port` (TLS tunnels). The proxy answers `200 Connection
 //!   Established`, terminates TLS on the upgraded stream using a leaf cert
-//!   minted by the ephemeral [`Ca`], and serves HTTP/1.1 on the decrypted
+//!   minted by the ephemeral `Ca`, and serves HTTP/1.1 on the decrypted
 //!   side — feeding requests through the same forward-and-scan path as the
 //!   plaintext branch.
 //!
@@ -393,6 +393,13 @@ impl Inner {
     }
 }
 
+/// Shared rustls crypto provider, built once per process.
+pub(crate) fn crypto_provider() -> Arc<rustls::crypto::CryptoProvider> {
+    static PROVIDER: std::sync::OnceLock<Arc<rustls::crypto::CryptoProvider>> =
+        std::sync::OnceLock::new();
+    Arc::clone(PROVIDER.get_or_init(|| Arc::new(rustls::crypto::aws_lc_rs::default_provider())))
+}
+
 /// Platform trust roots, loaded once per process and shared by the proxy's
 /// upstream verifier and the Beamline client. Loading takes ~130 ms on macOS,
 /// so it runs on background threads; [`Proxy::spawn`] starts it while the
@@ -428,7 +435,9 @@ fn upstream_tls_config(
     if roots.is_empty() {
         bail!("no native TLS roots found; cannot verify upstream servers");
     }
-    let mut config = ClientConfig::builder()
+    let mut config = ClientConfig::builder_with_provider(crypto_provider())
+        .with_safe_default_protocol_versions()
+        .context("configure upstream TLS")?
         .with_root_certificates(roots)
         .with_no_client_auth();
     config.alpn_protocols = vec![b"http/1.1".to_vec()];
@@ -711,9 +720,17 @@ async fn run_mitm_after_upgrade(
         return;
     }
     let resolver = CaResolver::new(proxy.inner.ca.clone(), host);
-    let mut server_config = ServerConfig::builder()
-        .with_no_client_auth()
-        .with_cert_resolver(Arc::new(resolver));
+    let mut server_config = match ServerConfig::builder_with_provider(crypto_provider())
+        .with_safe_default_protocol_versions()
+    {
+        Ok(builder) => builder
+            .with_no_client_auth()
+            .with_cert_resolver(Arc::new(resolver)),
+        Err(e) => {
+            tracing::warn!(authority, error = %e, "tls config failed");
+            return;
+        }
+    };
     server_config.alpn_protocols = vec![b"http/1.1".to_vec()];
     let tls = match TlsAcceptor::from(Arc::new(server_config)).accept(io).await {
         Ok(s) => s,

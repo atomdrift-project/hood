@@ -223,7 +223,7 @@ fn is_executable(p: &Path) -> bool {
 }
 
 /// Run the real program and return its exit code: behind the proxy with
-/// `env`, or untouched without one, when [`dispatch`] found nothing to fetch.
+/// `env`, or untouched without one, when [`dispatch`](super::dispatch) found nothing to fetch.
 ///
 /// `shim_dir`, when supplied, is excluded from `PATH` resolution so an
 /// installed Hood shim cannot recursively invoke itself.

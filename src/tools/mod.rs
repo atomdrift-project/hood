@@ -326,7 +326,7 @@ impl Tool {
     }
 
     /// Whether this tool could plausibly exist on `os`, as
-    /// [`std::env::consts::OS`] spells it; see [`Platforms`].
+    /// [`std::env::consts::OS`] spells it; see `Platforms`.
     #[must_use]
     pub fn plausible_on(self, os: &str) -> bool {
         match self.spec().platforms {

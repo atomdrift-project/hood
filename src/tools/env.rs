@@ -462,7 +462,7 @@ fn write_shared(path: &Path, contents: &[u8]) -> std::io::Result<()> {
 /// Build a child environment whose owner keeps its temporary CA file alive.
 ///
 /// The directory and its files are readable by every user, for children
-/// that drop to another user (see [`write_shared`]); only their owner can
+/// that drop to another user (see `write_shared`); only their owner can
 /// change them.
 ///
 /// # Errors

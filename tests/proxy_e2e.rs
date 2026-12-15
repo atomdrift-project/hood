@@ -173,9 +173,14 @@ async fn start_https_origin() -> Result<(SocketAddr, String)> {
     start_https_origin_at("127.0.0.1:0").await
 }
 
+fn crypto_provider() -> Arc<rustls::crypto::CryptoProvider> {
+    Arc::new(rustls::crypto::aws_lc_rs::default_provider())
+}
+
 async fn start_https_origin_at(bind: &str) -> Result<(SocketAddr, String)> {
     let tls = make_origin_tls()?;
-    let server_cfg = rustls::ServerConfig::builder()
+    let server_cfg = rustls::ServerConfig::builder_with_provider(crypto_provider())
+        .with_safe_default_protocol_versions()?
         .with_no_client_auth()
         .with_single_cert(tls.cert_chain, tls.key_der)?;
     let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(server_cfg));
@@ -851,7 +856,8 @@ async fn ipv6_literal_origin_round_trips_over_https_without_sni() -> Result<()> 
     for cert in roots_from_pem(&hood_ca) {
         roots.add(cert)?;
     }
-    let client_cfg = rustls::ClientConfig::builder()
+    let client_cfg = rustls::ClientConfig::builder_with_provider(crypto_provider())
+        .with_safe_default_protocol_versions()?
         .with_root_certificates(roots)
         .with_no_client_auth();
     let server_name = rustls::pki_types::ServerName::IpAddress(origin_addr.ip().into());
@@ -1095,7 +1101,8 @@ async fn fetch_through_tunnel(
     for cert in roots_from_pem(origin_ca_pem) {
         roots.add(cert)?;
     }
-    let client_cfg = rustls::ClientConfig::builder()
+    let client_cfg = rustls::ClientConfig::builder_with_provider(crypto_provider())
+        .with_safe_default_protocol_versions()?
         .with_root_certificates(roots)
         .with_no_client_auth();
     let mut tls = tokio_rustls::TlsConnector::from(Arc::new(client_cfg))

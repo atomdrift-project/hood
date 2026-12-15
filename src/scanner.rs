@@ -6,7 +6,7 @@
 //! Beamline, local analysis. The
 //! last two overlap. Beamline is asked about a public package as soon as it
 //! is requested, and local analysis starts beside a lookup that has not
-//! answered within [`HEDGE`] of the download finishing.
+//! answered within `HEDGE` of the download finishing.
 
 use std::ops::ControlFlow;
 use std::path::PathBuf;

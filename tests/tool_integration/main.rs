@@ -337,12 +337,15 @@ impl TestOrigin {
         let mut leaf = CertificateParams::default();
         leaf.subject_alt_names = vec![rcgen::SanType::IpAddress([127, 0, 0, 1].into())];
         let leaf_cert = leaf.signed_by(&leaf_key, &Issuer::new(root, root_key))?;
-        let config = rustls::ServerConfig::builder()
-            .with_no_client_auth()
-            .with_single_cert(
-                vec![leaf_cert.der().clone()],
-                PrivatePkcs8KeyDer::from(leaf_key.serialize_der()).into(),
-            )?;
+        let config = rustls::ServerConfig::builder_with_provider(Arc::new(
+            rustls::crypto::aws_lc_rs::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()?
+        .with_no_client_auth()
+        .with_single_cert(
+            vec![leaf_cert.der().clone()],
+            PrivatePkcs8KeyDer::from(leaf_key.serialize_der()).into(),
+        )?;
         Self::serve(Some((TlsAcceptor::from(Arc::new(config)), root_cert.pem()))).await
     }
 

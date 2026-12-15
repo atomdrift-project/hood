@@ -592,7 +592,7 @@ fn write_pretty<W: Write>(w: &mut W, p: &Panel<'_>, c: Palette) -> io::Result<He
         // elsewhere the text alone shows. `fg`'s reset ends the underline.
         Some(report) => {
             let shown = report.strip_prefix("https://").unwrap_or(&report);
-            writeln!(w, "  {}", fg(c.dim, "Full report:"))?;
+            writeln!(w, "  {}", fg(c.dim, "False positive? Request a rescan:"))?;
             writeln!(
                 w,
                 "  \x1b]8;;{report}\x1b\\\x1b[4m{}\x1b]8;;\x1b\\",
@@ -1221,7 +1221,10 @@ mod tests {
         );
         // Nothing Beamline knows: the bare hash, no report link, no ⚡.
         assert!(s.contains(&format!("  SHA-256: {SHA}\n")), "{s}");
-        assert!(!s.contains("sha256.is") && !s.contains('⚡'), "{s}");
+        assert!(
+            !s.contains("sha256.is") && !s.contains("rescan") && !s.contains('⚡'),
+            "{s}"
+        );
         assert!(
             s.contains("To download anyway (not recommended):\n  HOOD_BYPASS=3 curl -LO https://github.com/"),
             "{s}"
@@ -1264,7 +1267,9 @@ mod tests {
             "{s}"
         );
         assert!(
-            s.contains(&format!("  Full report:\n  sha256.is/{SHA}\n\n")),
+            s.contains(&format!(
+                "  False positive? Request a rescan:\n  sha256.is/{SHA}\n\n"
+            )),
             "{s}"
         );
         assert!(
@@ -1307,7 +1312,9 @@ mod tests {
         };
         let s = pretty(&p);
         assert!(
-            s.contains(&format!("  Full report:\n  sha256.is/{SHA}\n\n")),
+            s.contains(&format!(
+                "  False positive? Request a rescan:\n  sha256.is/{SHA}\n\n"
+            )),
             "{s}"
         );
         assert!(
@@ -1344,7 +1351,9 @@ mod tests {
         assert!(!s.contains("% confidence"), "{s}");
         assert!(s.contains("  ⚡  steals credentials\n"), "{s}");
         assert!(
-            s.contains(&format!("  Full report:\n  sha256.is/{SHA}\n\n")),
+            s.contains(&format!(
+                "  False positive? Request a rescan:\n  sha256.is/{SHA}\n\n"
+            )),
             "{s}"
         );
         assert!(s.contains("  ●●● reads ~/.ssh\n"), "{s}");
@@ -1387,7 +1396,9 @@ mod tests {
             "{s}"
         );
         assert!(
-            s.contains(&format!("  Full report:\n  sha256.is/{SHA}\n\n")),
+            s.contains(&format!(
+                "  False positive? Request a rescan:\n  sha256.is/{SHA}\n\n"
+            )),
             "{s}"
         );
         // Local analysis decided, so its traits are the evidence.
@@ -1426,7 +1437,9 @@ mod tests {
         );
         assert!(!s.contains('⚡') && !s.contains('●'), "{s}");
         assert!(
-            s.contains(&format!("  Full report:\n  sha256.is/{SHA}\n\n")),
+            s.contains(&format!(
+                "  False positive? Request a rescan:\n  sha256.is/{SHA}\n\n"
+            )),
             "{s}"
         );
     }
@@ -1461,7 +1474,9 @@ mod tests {
                 "{s}"
             );
             assert!(
-                s.contains(&format!("  Full report:\n  sha256.is/{SHA}\n\n")),
+                s.contains(&format!(
+                    "  False positive? Request a rescan:\n  sha256.is/{SHA}\n\n"
+                )),
                 "{s}"
             );
         }

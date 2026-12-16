@@ -2,8 +2,8 @@
 
 ## Supported versions
 
-`hood` is highly experimental. Until the first stable release, only the current
-`main` branch and the newest prerelease receive security fixes.
+Only the current `main` branch and the latest `1.x` release receive security
+fixes.
 
 ## Reporting a vulnerability
 

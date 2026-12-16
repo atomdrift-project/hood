@@ -2,6 +2,17 @@
 
 All notable changes to hood. Versions follow [semantic versioning](https://semver.org/spec/v2.0.0.html).
 
+## 1.0.0 (2026-12-16)
+
+Hood leaves beta behind: the supply-chain firewall and its local analysis stack are now stable.
+
+### Features
+
+- Graduate Hood to `1.0.0`, shedding the beta label and shipping real releases instead of prereleases.
+- Switch to the final `atomdrift-scan 3.0.0` release, dropping release candidates from the local scanner.
+- Move binform and unpack to `1.0.0`, update fletch to 3.3.0 and stng to 3.2.0, and refresh cleave and filefacts.
+- Add the Windows PowerShell installer command to the README and update `SECURITY.md` for 1.x support.
+
 ## 0.9.0 (2026-12-15)
 
 ### Features

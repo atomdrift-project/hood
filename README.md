@@ -1,6 +1,5 @@
 # Atomdrift Hood
 
-[![Status: beta](https://img.shields.io/badge/status-beta-E5A50A)](CHANGELOG.md)
 [![CI](https://github.com/atomdrift-project/hood/actions/workflows/ci.yml/badge.svg)](https://github.com/atomdrift-project/hood/actions/workflows/ci.yml)
 [![License: Apache-2.0](https://img.shields.io/github/license/atomdrift-project/hood)](LICENSE)
 

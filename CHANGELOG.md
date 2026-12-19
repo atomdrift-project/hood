@@ -2,6 +2,12 @@
 
 All notable changes to hood. Versions follow [semantic versioning](https://semver.org/spec/v2.0.0.html).
 
+## Unreleased
+
+### Fixes
+
+- Keep the extension under a compressed one when a large download spills to disk, so `feed.json.gz` is scanned as JSON at any size.
+
 ## 1.0.0 (2026-12-16)
 
 Hood leaves beta behind: the supply-chain firewall and its local analysis stack are now stable.

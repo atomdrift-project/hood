@@ -1511,20 +1511,31 @@ async fn spill_to_disk(
 /// Derive a filename suffix from a URL so a spill file carries the payload's real
 /// extension — cleave's type detection keys on it. Empty when there's no clean,
 /// short, alphanumeric extension to copy.
+///
+/// A compressed name keeps the extension under the codec's, so `feed.json.gz`
+/// is scanned as JSON whether it is in RAM or on disk. A tar needs no such help:
+/// its contents identify it.
 fn temp_suffix(url: &str) -> String {
     // The query and fragment go first: a `/` inside one (`?r=/a.txt`) must not
     // let the server choose the extension cleave sees.
     let path = url.split(['?', '#']).next().unwrap_or_default();
     let basename = path.rsplit('/').next().unwrap_or_default();
-    match basename.rsplit_once('.') {
-        Some((_, ext))
-            if !ext.is_empty()
-                && ext.len() <= 16
-                && ext.bytes().all(|b| b.is_ascii_alphanumeric()) =>
-        {
-            format!(".{ext}")
+    fn split(name: &str) -> Option<(&str, &str)> {
+        name.rsplit_once('.').filter(|(_, ext)| {
+            (1..=16).contains(&ext.len()) && ext.bytes().all(|b| b.is_ascii_alphanumeric())
+        })
+    }
+    let Some((stem, ext)) = split(basename) else {
+        return String::new();
+    };
+    let codec = ["gz", "bz2", "xz", "zst"]
+        .iter()
+        .any(|codec| ext.eq_ignore_ascii_case(codec));
+    match split(stem) {
+        Some((_, inner)) if codec && !inner.eq_ignore_ascii_case("tar") => {
+            format!(".{inner}.{ext}")
         }
-        _ => String::new(),
+        _ => format!(".{ext}"),
     }
 }
 
@@ -1899,6 +1910,11 @@ mod tests {
             ("https://x/pkg.tgz#/a.txt", ".tgz"),
             ("https://x/download?file=a.exe", ""),
             ("https://x/archive.tar.gz", ".gz"),
+            ("https://x/feed.stix.json.gz", ".json.gz"),
+            ("https://x/feed.json.ZST?r=/a.txt", ".json.ZST"),
+            ("https://x/odd.j-n.gz", ".gz"),
+            ("https://x/feed.gz", ".gz"),
+            ("https://x/a.json.exe", ".exe"),
             ("https://x/odd.t-z", ""),
             ("https://x/", ""),
         ] {

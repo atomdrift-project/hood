@@ -13,6 +13,9 @@ use crate::beamline::Assessment;
 
 pub(crate) const TTL: Duration = Duration::from_hours(30 * 24);
 const UNMEASURED_TTL: Duration = Duration::from_mins(1);
+/// How long a verdict that can block is kept: briefly, so that a false
+/// positive corrected at Beamline does not go on blocking here.
+const BLOCK_TTL: Duration = Duration::from_mins(5);
 const MAX_ENTRY_BYTES: u64 = 128 * 1024;
 /// Not a `.json` name, so pruning leaves it alone.
 const QUOTA_STAMP: &str = "quota-reset";
@@ -103,15 +106,17 @@ impl Cache {
     }
 
     fn fresh(entry: &Entry, now: SystemTime) -> bool {
-        let ttl = if entry
+        let measured = entry
             .assessment
             .engine_version
             .as_ref()
-            .is_some_and(|version| !version.is_empty())
-        {
+            .is_some_and(|version| !version.is_empty());
+        let ttl = if !measured {
+            UNMEASURED_TTL
+        } else if entry.assessment.is_benign() {
             TTL
         } else {
-            UNMEASURED_TTL
+            BLOCK_TTL
         };
         now.duration_since(UNIX_EPOCH)
             .ok()
@@ -227,7 +232,7 @@ mod tests {
     }
 
     #[test]
-    fn thirty_day_lifetime_is_fixed_and_rejects_future_timestamps() {
+    fn a_benign_verdict_lives_thirty_days_and_rejects_future_timestamps() {
         let entry = Entry {
             stored_at: 1_000,
             assessment: assessment(),
@@ -243,6 +248,45 @@ mod tests {
                 Cache::fresh(&entry, UNIX_EPOCH + Duration::from_secs(now)),
                 expected
             );
+        }
+    }
+
+    #[test]
+    fn a_blocking_verdict_is_asked_about_again_after_five_minutes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cache = cache(tmp.path());
+        let purl = "pkg:npm/demo@1";
+        for severity in ["suspicious", "hostile"] {
+            let blocking: Assessment = serde_json::from_value(serde_json::json!({
+                "status": "analyzed", "severity": severity, "sha256": SHA,
+                "engine_version": "test-engine", "findings": []
+            }))
+            .unwrap();
+            let mut entry = Entry {
+                stored_at: 1_000,
+                assessment: blocking.clone(),
+            };
+            for (now, expected) in [(1_299, true), (1_300, false)] {
+                assert_eq!(
+                    Cache::fresh(&entry, UNIX_EPOCH + Duration::from_secs(now)),
+                    expected,
+                    "{severity} at {now}"
+                );
+            }
+
+            // Both by digest and by package, on disk.
+            cache.put(SHA, blocking.clone()).unwrap();
+            cache.put_coordinate(purl, blocking).unwrap();
+            assert!(cache.get(SHA).is_some());
+            assert!(cache.coordinate(purl).is_some());
+            let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
+            entry.stored_at = now.as_secs() - BLOCK_TTL.as_secs();
+            let expired = serde_json::to_vec(&entry).unwrap();
+            for key in [SHA, &Cache::coordinate_key(purl)] {
+                std::fs::write(cache.path(key).unwrap(), &expired).unwrap();
+            }
+            assert!(cache.get(SHA).is_none());
+            assert!(cache.coordinate(purl).is_none());
         }
     }
 

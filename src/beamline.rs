@@ -147,6 +147,11 @@ impl Assessment {
         self.severity == Severity::Suspicious && !self.measured()
     }
 
+    /// Whether Beamline graded the bytes benign: anything else can block them.
+    pub(crate) fn is_benign(&self) -> bool {
+        self.severity == Severity::Benign
+    }
+
     /// Whether this is a finished analysis with a verdict, on whichever
     /// bytes it names.
     pub(crate) fn is_verdict(&self) -> bool {

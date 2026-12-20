@@ -157,6 +157,8 @@ codegen-units = 1
 # filefacts, fletch, hood and scan. Remove from all five once a release
 # carries these changes.
 [patch.crates-io]
+# Avoid allocating placeholder objects for undefined YARA-X lookups.
+yara-x = { git = "https://github.com/tstromberg/yara-x", branch = "perf" }
 # Inherited from a sibling by update-deps: [patch] applies only in the root.
 regex-syntax = { git = "https://github.com/tstromberg/regex" }
 # Inherited from a sibling by update-deps: [patch] applies only in the root.

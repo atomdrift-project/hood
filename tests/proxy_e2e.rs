@@ -831,7 +831,7 @@ async fn fetch_gzip_labelled(
 ) -> Result<reqwest::Response> {
     drop(rustls::crypto::aws_lc_rs::default_provider().install_default());
     let mut response = format!(
-        "HTTP/1.1 {status}\r\nContent-Encoding: gzip\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n",
+        "HTTP/1.1 {status}\r\nContent-Encoding: gzip\r\nContent-MD5: of-the-gzip\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n",
     )
     .into_bytes();
     // Small chunks, so members, headers and trailers all straddle frames.
@@ -869,6 +869,8 @@ async fn unrequested_gzip_is_scanned_and_delivered_decoded() -> Result<()> {
         let resp = fetch_gzip_labelled("200 OK", &body, "gzip, br", scanner, cfg).await?;
         assert_eq!(resp.status(), 200);
         assert!(!resp.headers().contains_key("content-encoding"));
+        // The digest NuGet sends is of the gzip, not of what is delivered.
+        assert!(!resp.headers().contains_key("content-md5"));
         assert_eq!(resp.content_length(), Some(decoded.len() as u64));
         assert_eq!(resp.bytes().await?, decoded);
     }
@@ -883,6 +885,7 @@ async fn gzip_reaches_a_client_that_did_not_ask_for_it_byte_for_byte() -> Result
     assert_eq!(resp.status(), 200);
     // With no label, nothing downstream decodes what hood scanned as a file.
     assert!(!resp.headers().contains_key("content-encoding"));
+    assert!(resp.headers().contains_key("content-md5"));
     assert_eq!(resp.bytes().await?, body);
     Ok(())
 }

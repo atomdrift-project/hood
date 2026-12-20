@@ -106,9 +106,23 @@ fn passthrough_body(body: Incoming) -> ProxyBody {
 /// the size policy sees each frame before the next is decoded.
 const GUNZIP_STEP: usize = 16 * 1024;
 
+/// Headers that describe a body as encoded, and so are wrong once it is decoded.
+const DESCRIBES_ENCODED_BODY: &[&str] = &[
+    "content-encoding",
+    "content-length",
+    "content-md5",
+    "content-digest",
+    "repr-digest",
+    "digest",
+];
+
 /// Decode a gzip-encoded upstream body as it arrives. A corrupt or truncated
-/// one ends in an error. An empty one is empty: servers label those too.
-fn gunzip_body(body: Incoming) -> ProxyBody {
+/// one ends in an error. An empty one is empty: servers label those too. The
+/// response's `headers` lose whatever [`DESCRIBES_ENCODED_BODY`].
+fn gunzip_body(headers: &mut HeaderMap, body: Incoming) -> ProxyBody {
+    for stale in DESCRIBES_ENCODED_BODY {
+        headers.remove(*stale);
+    }
     let start = Some((body, Bytes::new(), None));
     let frames = futures_util::stream::try_unfold(start, |state| async move {
         let Some((mut body, mut input, mut decoder)) = state else {
@@ -125,13 +139,14 @@ fn gunzip_body(body: Incoming) -> ProxyBody {
                 .unwrap_or_default();
         }
         let step = input.split_to(input.len().min(GUNZIP_STEP));
-        let mut decoded = Vec::new();
-        if !step.is_empty() {
+        let output = if step.is_empty() {
+            Vec::new()
+        } else {
             let decoder = decoder.get_or_insert_with(|| MultiGzDecoder::new(Vec::new()));
             decoder.write_all(&step)?;
-            decoded = std::mem::take(decoder.get_mut());
-        }
-        let frame = Frame::data(Bytes::from(decoded));
+            std::mem::take(decoder.get_mut())
+        };
+        let frame = Frame::data(Bytes::from(output));
         Ok(Some((frame, Some((body, input, decoder)))))
     });
     BodyExt::boxed(StreamBody::new(frames))
@@ -964,9 +979,7 @@ impl Proxy {
             // A range of a gzip stream cannot be decoded on its own.
             Some(encoding) if is_gzip(&encoding) && parts.status != StatusCode::PARTIAL_CONTENT => {
                 tracing::debug!(url = %ShownUrl(&scan_url), "decoding unrequested gzip");
-                parts.headers.remove(CONTENT_ENCODING);
-                parts.headers.remove(CONTENT_LENGTH);
-                gunzip_body(body)
+                gunzip_body(&mut parts.headers, body)
             }
             Some(encoding) => {
                 let why = format!("response is {encoding}-encoded despite an identity request");
@@ -1336,7 +1349,7 @@ fn content_encoding(headers: &HeaderMap) -> Option<String> {
 }
 
 /// Whether `coding` names gzip; RFC 9110 §8.4.1.3 keeps `x-gzip` as an alias.
-fn is_gzip(coding: &str) -> bool {
+const fn is_gzip(coding: &str) -> bool {
     coding.eq_ignore_ascii_case("gzip") || coding.eq_ignore_ascii_case("x-gzip")
 }
 

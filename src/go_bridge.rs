@@ -111,10 +111,27 @@ impl GoBridge {
     ///
     /// Returns an error for malformed or unsupported proxy and sumdb URLs.
     pub fn new(goproxy: &str, gosumdb: &str) -> Result<Self> {
-        Ok(Self {
+        let bridge = Self {
             proxies: parse_proxy_chain(goproxy)?,
             sumdb: parse_sumdb(gosumdb)?,
-        })
+        };
+        if bridge.direct_first() {
+            tracing::warn!(
+                goproxy,
+                "GOPROXY=direct bypasses hood's Go bridge for now; vanity import paths such as golang.org/x will fail"
+            );
+        }
+        Ok(bridge)
+    }
+
+    /// Whether `GOPROXY` sends every fetch to `direct` before any proxy. Go
+    /// then makes its own HTTPS requests, such as `?go-get=1` lookups for
+    /// vanity import paths, which cannot trust hood's CA where the bridge is
+    /// needed.
+    fn direct_first(&self) -> bool {
+        self.proxies
+            .first()
+            .is_some_and(|entry| entry.endpoint == ProxyEndpoint::Direct)
     }
 
     /// Build child values once the proxy has bound its ephemeral port and its
@@ -282,6 +299,15 @@ mod tests {
 
     fn addr() -> SocketAddr {
         "127.0.0.1:43210".parse().unwrap()
+    }
+
+    #[test]
+    fn direct_first_only_when_no_proxy_precedes_direct() {
+        let first = |goproxy| GoBridge::new(goproxy, "off").unwrap().direct_first();
+        assert!(first("direct"));
+        assert!(first("direct,https://proxy.golang.org"));
+        assert!(!first("https://proxy.golang.org,direct"));
+        assert!(!first("off"));
     }
 
     #[test]

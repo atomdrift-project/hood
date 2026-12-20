@@ -344,6 +344,8 @@ struct Inner {
     go_bridge_token: String,
     /// Whether this run has yet said that git passes uninspected.
     git_tunnel_reported: AtomicBool,
+    /// Whether this run has yet warned that a client rejects hood's CA.
+    ca_rejection_reported: AtomicBool,
     config: Config,
 }
 
@@ -382,6 +384,7 @@ impl Proxy {
                 upstream_tls: tokio::sync::OnceCell::new(),
                 go_bridge_token,
                 git_tunnel_reported: AtomicBool::new(false),
+                ca_rejection_reported: AtomicBool::new(false),
                 config,
             }),
         })
@@ -794,8 +797,20 @@ async fn run_mitm_after_upgrade(
         Err(e) => {
             if is_client_hangup(&e) {
                 tracing::debug!(authority, error = %e, "tls accept failed");
-            } else {
+            } else if !rejects_hood_ca(&e) {
                 tracing::warn!(authority, error = %e, "tls accept failed");
+            } else if !proxy
+                .inner
+                .ca_rejection_reported
+                .swap(true, Ordering::Relaxed)
+            {
+                tracing::warn!(
+                    authority,
+                    error = %e,
+                    "tls accept failed: client does not trust hood's CA; repeats are logged at debug"
+                );
+            } else {
+                tracing::debug!(authority, error = %e, "tls accept failed");
             }
             return;
         }
@@ -814,6 +829,20 @@ fn is_client_hangup(e: &std::io::Error) -> bool {
     matches!(
         e.kind(),
         UnexpectedEof | ConnectionReset | ConnectionAborted | BrokenPipe | TimedOut
+    )
+}
+
+/// Whether the client aborted the handshake because it does not trust the
+/// leaf hood minted. Go on macOS and Windows sends `bad_certificate`; other
+/// TLS stacks send `unknown_ca` or `certificate_unknown`.
+fn rejects_hood_ca(e: &std::io::Error) -> bool {
+    use rustls::AlertDescription::{BadCertificate, CertificateUnknown, UnknownCA};
+    matches!(
+        e.get_ref()
+            .and_then(|inner| inner.downcast_ref::<rustls::Error>()),
+        Some(rustls::Error::AlertReceived(
+            BadCertificate | CertificateUnknown | UnknownCA
+        ))
     )
 }
 
@@ -1848,6 +1877,23 @@ mod tests {
         assert!(is_client_hangup(&Error::from(ErrorKind::TimedOut)));
         assert!(is_client_hangup(&Error::from(ErrorKind::ConnectionReset)));
         assert!(!is_client_hangup(&Error::new(
+            ErrorKind::InvalidData,
+            "bad certificate"
+        )));
+    }
+
+    #[test]
+    fn ca_rejections_are_told_apart_from_other_tls_failures() {
+        use std::io::{Error, ErrorKind};
+        let alert = |a| Error::new(ErrorKind::InvalidData, rustls::Error::AlertReceived(a));
+        assert!(rejects_hood_ca(&alert(
+            rustls::AlertDescription::BadCertificate
+        )));
+        assert!(rejects_hood_ca(&alert(rustls::AlertDescription::UnknownCA)));
+        assert!(!rejects_hood_ca(&alert(
+            rustls::AlertDescription::HandshakeFailure
+        )));
+        assert!(!rejects_hood_ca(&Error::new(
             ErrorKind::InvalidData,
             "bad certificate"
         )));

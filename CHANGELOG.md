@@ -2,23 +2,26 @@
 
 All notable changes to hood. Versions follow [semantic versioning](https://semver.org/spec/v2.0.0.html).
 
-## Unreleased
+## 1.0.0 (2026-12-20)
 
-### Fixes
+### Security
 
-- Keep the extension under a compressed one when a large download spills to disk, so `feed.json.gz` is scanned as JSON at any size.
-- Decode and scan gzip that servers send despite an identity request, instead of blocking it, so NuGet's `registration5-gz-*` metadata works.
-
-## 1.0.0 (2026-12-16)
-
-Hood leaves beta behind: the supply-chain firewall and its local analysis stack are now stable.
+- A tiny hostile SquashFS image could exhaust memory through `ruzstd` (RUSTSEC-2026-0344); the new decoder enforces limits.
 
 ### Features
 
-- Graduate Hood to `1.0.0`, shedding the beta label and shipping real releases instead of prereleases.
-- Switch to the final `atomdrift-scan 3.0.0` release, dropping release candidates from the local scanner.
-- Move binform and unpack to `1.0.0`, update fletch to 3.3.0 and stng to 3.2.0, and refresh cleave and filefacts.
-- Add the Windows PowerShell installer command to the README and update `SECURITY.md` for 1.x support.
+- Hood is `1.0.0`: the beta label is gone, and releases are no longer prereleases.
+- The embedded scanner is now atomscan 3.1, a real release, not another release candidate.
+- Package install hooks that reach a suspicious script, even through imports, are now flagged.
+- Perl packages get real data-flow tracing, from `%ENV` reads into dangerous calls.
+
+### Fixes
+
+- Gzip that servers send unasked is now decoded and scanned, not blocked, so NuGet metadata works.
+- Verdicts that can block are cached for five minutes, not thirty days, so corrected false positives stop hurting.
+- Large compressed downloads such as `feed.json.gz` are scanned as what they contain, not just as gzip.
+- Nuitka 4 one-file programs are now unpacked; their bundled code went unscanned.
+- With `GOPROXY=direct`, hood now says up front that vanity import paths will fail, and warns once, not per request, when a client rejects its CA.
 
 ## 0.9.0 (2026-12-15)
 

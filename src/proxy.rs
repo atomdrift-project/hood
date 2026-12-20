@@ -1516,15 +1516,16 @@ async fn spill_to_disk(
 /// is scanned as JSON whether it is in RAM or on disk. A tar needs no such help:
 /// its contents identify it.
 fn temp_suffix(url: &str) -> String {
-    // The query and fragment go first: a `/` inside one (`?r=/a.txt`) must not
-    // let the server choose the extension cleave sees.
-    let path = url.split(['?', '#']).next().unwrap_or_default();
-    let basename = path.rsplit('/').next().unwrap_or_default();
     fn split(name: &str) -> Option<(&str, &str)> {
         name.rsplit_once('.').filter(|(_, ext)| {
             (1..=16).contains(&ext.len()) && ext.bytes().all(|b| b.is_ascii_alphanumeric())
         })
     }
+
+    // The query and fragment go first: a `/` inside one (`?r=/a.txt`) must not
+    // let the server choose the extension cleave sees.
+    let path = url.split(['?', '#']).next().unwrap_or_default();
+    let basename = path.rsplit('/').next().unwrap_or_default();
     let Some((stem, ext)) = split(basename) else {
         return String::new();
     };

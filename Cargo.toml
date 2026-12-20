@@ -69,6 +69,8 @@ bytes = "1"
 cleave = { git = "https://github.com/atomdrift-project/cleave.git" }
 clap = { version = "4", features = ["derive"] }
 dirs = "6"
+# Decodes gzip from origins that send it unasked. Already in the graph via cleave.
+flate2 = "1"
 fletch = { git = "https://github.com/atomdrift-project/fletch.git" }
 http-body-util = "0.1"
 hyper = { version = "1", features = ["server", "client", "http1"] }
@@ -112,7 +114,6 @@ tikv-jemallocator = "0.7"
 burton = { git = "https://github.com/atomdrift-project/burton.git" }
 # Lets the gate tests load those bundles from a tempdir.
 scan = { package = "atomdrift-scan", git = "https://github.com/atomdrift-project/scan.git", features = ["test-support"] }
-flate2 = "1"
 tar = "0.4"
 tokio = { version = "1", features = ["test-util", "macros"] }
 zip = { version = "8.6", default-features = false }

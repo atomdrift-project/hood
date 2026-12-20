@@ -10,6 +10,7 @@
 // semantics. Every other lint stays on — same bar as production code.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
+use std::io::Write as _;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
@@ -781,6 +782,150 @@ async fn encoded_response_cannot_pass_as_inspected() -> Result<()> {
     assert_eq!(resp.status().as_u16(), 451);
 
     handle.stop().await;
+    Ok(())
+}
+
+/// Clears only a body identical to this one, so a forwarded response proves
+/// what was scanned.
+#[derive(Debug)]
+struct ClearsOnly(Vec<u8>);
+
+#[async_trait::async_trait]
+impl Scanner for ClearsOnly {
+    async fn scan(&self, req: ScanRequest) -> Verdict {
+        if req.body == self.0 {
+            Verdict::Allow
+        } else {
+            Verdict::Block(BlockReason::Hostile)
+        }
+    }
+    async fn scan_disk(&self, req: DiskScanRequest) -> Verdict {
+        if std::fs::read(req.path).unwrap() == self.0 {
+            Verdict::Allow
+        } else {
+            Verdict::Block(BlockReason::Hostile)
+        }
+    }
+    fn scan_limit(&self, _url: &str, _limit: u64, _size: Option<u64>) -> Verdict {
+        withheld("download exceeds inspection limit")
+    }
+    fn uninspectable(&self, _url: &str, why: &str) -> Verdict {
+        withheld(why)
+    }
+}
+
+fn gzip(bytes: &[u8]) -> Vec<u8> {
+    let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+    encoder.write_all(bytes).unwrap();
+    encoder.finish().unwrap()
+}
+
+/// Fetch, through hood, `body` from an origin that labels it gzip whatever the
+/// request asked for.
+async fn fetch_gzip_labelled(
+    status: &str,
+    body: &[u8],
+    accept: &str,
+    scanner: impl Scanner + 'static,
+    cfg: Config,
+) -> Result<reqwest::Response> {
+    drop(rustls::crypto::aws_lc_rs::default_provider().install_default());
+    let mut response = format!(
+        "HTTP/1.1 {status}\r\nContent-Encoding: gzip\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n",
+    )
+    .into_bytes();
+    // Small chunks, so members, headers and trailers all straddle frames.
+    for chunk in body.chunks(7) {
+        response.extend_from_slice(format!("{:x}\r\n", chunk.len()).as_bytes());
+        response.extend_from_slice(chunk);
+        response.extend_from_slice(b"\r\n");
+    }
+    response.extend_from_slice(b"0\r\n\r\n");
+    let origin_addr = start_raw_origin(response).await?;
+    let proxy = Proxy::new(Arc::new(scanner), cfg)?;
+    let hood_ca = proxy.ca_pem().to_owned();
+    let handle = proxy.spawn().await?;
+    // This reqwest is built without gzip support: it shows the bytes as sent.
+    let resp = client_with_proxy(handle.addr, &hood_ca)
+        .get(format!("http://{origin_addr}/13.0.3.json"))
+        .header("accept-encoding", accept)
+        .send()
+        .await?;
+    handle.stop().await;
+    Ok(resp)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn unrequested_gzip_is_scanned_and_delivered_decoded() -> Result<()> {
+    // Two members: a decoder that stopped at the first would hide the second.
+    let body = [gzip(PAYLOAD), gzip(&big_payload())].concat();
+    let decoded = [PAYLOAD, &big_payload()].concat();
+    // In RAM, then spilled to disk.
+    for cfg in [
+        Config::default(),
+        Config::default().with_scan_limits(4096, 1024 * 1024)?,
+    ] {
+        let scanner = ClearsOnly(decoded.clone());
+        let resp = fetch_gzip_labelled("200 OK", &body, "gzip, br", scanner, cfg).await?;
+        assert_eq!(resp.status(), 200);
+        assert!(!resp.headers().contains_key("content-encoding"));
+        assert_eq!(resp.content_length(), Some(decoded.len() as u64));
+        assert_eq!(resp.bytes().await?, decoded);
+    }
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn gzip_reaches_a_client_that_did_not_ask_for_it_byte_for_byte() -> Result<()> {
+    let body = gzip(PAYLOAD);
+    let scanner = ClearsOnly(body.clone());
+    let resp = fetch_gzip_labelled("200 OK", &body, "identity", scanner, Config::default()).await?;
+    assert_eq!(resp.status(), 200);
+    // With no label, nothing downstream decodes what hood scanned as a file.
+    assert!(!resp.headers().contains_key("content-encoding"));
+    assert_eq!(resp.bytes().await?, body);
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn gzip_that_cannot_be_decoded_whole_is_never_delivered() -> Result<()> {
+    let body = gzip(&big_payload());
+    let cut = &body[..body.len() - 4];
+    let cfg = Config::default;
+    let resp = fetch_gzip_labelled("200 OK", cut, "gzip", AllowAll, cfg()).await?;
+    assert_eq!(resp.status(), 502);
+
+    let resp = fetch_gzip_labelled("200 OK", PAYLOAD, "gzip", AllowAll, cfg()).await?;
+    assert_eq!(resp.status(), 502);
+
+    let partial = "206 Partial Content";
+    let resp = fetch_gzip_labelled(partial, &body, "gzip", ClearsInspected, cfg()).await?;
+    assert_eq!(resp.status().as_u16(), 451);
+
+    // The scan limit counts decoded bytes, so a bomb stops there.
+    let small = cfg().with_scan_limits(4096, 16 * 1024)?;
+    let bomb = gzip(&vec![0; 8 * 1024 * 1024]);
+    assert!(bomb.len() < 16 * 1024);
+    let resp = fetch_gzip_labelled("200 OK", &bomb, "gzip", ClearsInspected, small).await?;
+    assert_eq!(resp.status().as_u16(), 451);
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_allowed_oversized_gzip_body_is_decoded_to_its_end() -> Result<()> {
+    let body = gzip(&big_payload());
+    let cfg = Config::default().with_scan_limits(4096, 16 * 1024)?;
+    let resp = fetch_gzip_labelled("200 OK", &body, "gzip", AllowAll, cfg).await?;
+    assert_eq!(resp.status(), 200);
+    assert_eq!(resp.bytes().await?, big_payload());
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_empty_body_labelled_gzip_is_empty() -> Result<()> {
+    let resp = fetch_gzip_labelled("200 OK", b"", "gzip", AllowAll, Config::default()).await?;
+    assert_eq!(resp.status(), 200);
+    assert!(resp.bytes().await?.is_empty());
     Ok(())
 }
 

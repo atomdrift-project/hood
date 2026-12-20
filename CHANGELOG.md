@@ -7,6 +7,7 @@ All notable changes to hood. Versions follow [semantic versioning](https://semve
 ### Fixes
 
 - Keep the extension under a compressed one when a large download spills to disk, so `feed.json.gz` is scanned as JSON at any size.
+- Decode and scan gzip that servers send despite an identity request, instead of blocking it, so NuGet's `registration5-gz-*` metadata works.
 
 ## 1.0.0 (2026-12-16)
 

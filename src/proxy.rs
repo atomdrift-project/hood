@@ -26,7 +26,12 @@
 //!   brew's git, which cannot be handed hood's CA, is tunnelled uninspected.
 //!
 //! Hop-by-hop headers are stripped on both legs and `Accept-Encoding` is forced
-//! to `identity` on outbound so we never have to decompress for scanning.
+//! to `identity` on outbound so bodies rarely need decoding. Some origins store
+//! only gzip and send it regardless (`NuGet`'s `registration5-gz-*`). Whatever
+//! arrives, the bytes scanned are the bytes delivered, with no
+//! `Content-Encoding` left for the client to apply: a client that accepts gzip
+//! gets the decoded body, any other the gzip file itself. Other codings are
+//! uninspectable.
 //!
 //! Response bodies are held until assessment. A body within the configured
 //! in-memory limit is buffered and scanned in RAM; a larger one spills to a
@@ -37,6 +42,7 @@
 //! never materializes whole in RAM.
 
 use std::convert::Infallible;
+use std::io::Write as _;
 use std::net::SocketAddr;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -48,6 +54,7 @@ use anyhow::{Context, Result, anyhow, bail};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use bytes::{Buf, Bytes};
+use flate2::write::MultiGzDecoder;
 use futures_util::{StreamExt, TryStreamExt};
 use http_body_util::combinators::BoxBody;
 use http_body_util::{BodyExt, BodyStream, Full, StreamBody};
@@ -89,10 +96,45 @@ fn full_body(bytes: Bytes) -> ProxyBody {
     Full::new(bytes).map_err(|e| match e {}).boxed()
 }
 
-/// Stream an upstream body straight through to the client without buffering —
-/// used only for inspection failures the scanner's policy explicitly allows.
+/// An upstream body as it arrives, unbuffered.
 fn passthrough_body(body: Incoming) -> ProxyBody {
     body.map_err(std::io::Error::other).boxed()
+}
+
+/// The most compressed input decoded into one frame. Gzip expands at most
+/// about 1000 to 1, so a frame stays under 17 MiB however hostile the body, and
+/// the size policy sees each frame before the next is decoded.
+const GUNZIP_STEP: usize = 16 * 1024;
+
+/// Decode a gzip-encoded upstream body as it arrives. A corrupt or truncated
+/// one ends in an error. An empty one is empty: servers label those too.
+fn gunzip_body(body: Incoming) -> ProxyBody {
+    let start = Some((body, Bytes::new(), None));
+    let frames = futures_util::stream::try_unfold(start, |state| async move {
+        let Some((mut body, mut input, mut decoder)) = state else {
+            return Ok::<_, std::io::Error>(None);
+        };
+        if input.is_empty() {
+            let Some(frame) = body.frame().await else {
+                let rest = decoder.map_or_else(|| Ok(Vec::new()), MultiGzDecoder::finish)?;
+                return Ok(Some((Frame::data(Bytes::from(rest)), None)));
+            };
+            input = frame
+                .map_err(std::io::Error::other)?
+                .into_data()
+                .unwrap_or_default();
+        }
+        let step = input.split_to(input.len().min(GUNZIP_STEP));
+        let mut decoded = Vec::new();
+        if !step.is_empty() {
+            let decoder = decoder.get_or_insert_with(|| MultiGzDecoder::new(Vec::new()));
+            decoder.write_all(&step)?;
+            decoded = std::mem::take(decoder.get_mut());
+        }
+        let frame = Frame::data(Bytes::from(decoded));
+        Ok(Some((frame, Some((body, input, decoder)))))
+    });
+    BodyExt::boxed(StreamBody::new(frames))
 }
 
 /// Upper bound on a response body buffered *in memory* for scanning. Larger
@@ -860,7 +902,8 @@ impl Proxy {
         if let Some(authorization) = url_authorization {
             headers.insert(AUTHORIZATION, authorization);
         }
-        // Force identity so we always see plaintext bytes for scanning.
+        // Ask for identity, so there is rarely anything to decode for scanning.
+        let gzip_accepted = accepts_gzip(headers);
         headers.insert(ACCEPT_ENCODING, HeaderValue::from_static("identity"));
         if brew_curl {
             // No resuming: see `Config::with_brew_clients`.
@@ -907,17 +950,33 @@ impl Proxy {
 
         let disk_cap = spill_cap(self.inner.config.max_scan_bytes);
 
-        // The request asked for `identity`. A server that encodes anyway would
-        // have hood inspect compressed bytes while a decoding client runs what
-        // they expand to, so an encoded body is one hood cannot inspect.
-        if let Some(encoding) = content_encoding(&parts.headers) {
-            let why = format!("response is {encoding}-encoded despite an identity request");
-            let verdict = self.inner.scanner.uninspectable(&scan_url, &why);
-            return uninspected(verdict, &scan_url, parts.status, || {
-                Ok(passthrough_body(body))
-            })?
-            .into_response(parts.status, parts.headers);
-        }
+        // The request asked for `identity`, but some servers encode anyway. Were
+        // the encoding left for the client to undo, it would run bytes hood
+        // never saw, so hood settles it here or calls the body uninspectable.
+        let body = match content_encoding(&parts.headers) {
+            None => passthrough_body(body),
+            // A client that never asked for gzip keeps what it is sent: for a
+            // mislabelled `.tar.gz`, the very file whose checksum it knows.
+            Some(encoding) if is_gzip(&encoding) && !gzip_accepted => {
+                parts.headers.remove(CONTENT_ENCODING);
+                passthrough_body(body)
+            }
+            // A range of a gzip stream cannot be decoded on its own.
+            Some(encoding) if is_gzip(&encoding) && parts.status != StatusCode::PARTIAL_CONTENT => {
+                tracing::debug!(url = %ShownUrl(&scan_url), "decoding unrequested gzip");
+                parts.headers.remove(CONTENT_ENCODING);
+                parts.headers.remove(CONTENT_LENGTH);
+                gunzip_body(body)
+            }
+            Some(encoding) => {
+                let why = format!("response is {encoding}-encoded despite an identity request");
+                let verdict = self.inner.scanner.uninspectable(&scan_url, &why);
+                return uninspected(verdict, &scan_url, parts.status, || {
+                    Ok(passthrough_body(body))
+                })?
+                .into_response(parts.status, parts.headers);
+            }
+        };
 
         // A declared oversized download is never buffered whole. Only its
         // head is, in case it is a model whose header can be judged alone.
@@ -945,7 +1004,7 @@ impl Proxy {
     /// of a model, is forwarded unscanned as before.
     async fn gate_on_model_header(
         &self,
-        mut body: Incoming,
+        mut body: ProxyBody,
         scan_url: &str,
         len: u64,
         limit: u64,
@@ -984,10 +1043,7 @@ impl Proxy {
         uninspected(verdict, scan_url, parts.status, || {
             let body =
                 futures_util::stream::iter([Ok(Frame::data(head)), Ok(Frame::data(overflow))])
-                    .chain(TryStreamExt::map_err(
-                        BodyStream::new(body),
-                        std::io::Error::other,
-                    ));
+                    .chain(BodyStream::new(body));
             Ok(BodyExt::boxed(StreamBody::new(body)))
         })?
         .into_response(parts.status, parts.headers)
@@ -1000,7 +1056,7 @@ impl Proxy {
     /// [`Config::with_brew_clients`].
     async fn hold_until_assessed(
         &self,
-        body: Incoming,
+        body: ProxyBody,
         scan_url: String,
         provenance: (Disclosure, Anticipated),
         keepalive: bool,
@@ -1139,10 +1195,7 @@ impl Proxy {
                     // then the rest of the upstream body, unread by hood.
                     let body = spill_stream(&tmp)?
                         .chain(futures_util::stream::iter([Ok(Frame::data(overflow))]))
-                        .chain(TryStreamExt::map_err(
-                            BodyStream::new(rest),
-                            std::io::Error::other,
-                        ));
+                        .chain(BodyStream::new(rest));
                     Ok(BodyExt::boxed(StreamBody::new(body)))
                 })?
             }
@@ -1282,6 +1335,30 @@ fn content_encoding(headers: &HeaderMap) -> Option<String> {
     (!codings.is_empty()).then(|| codings.join("+"))
 }
 
+/// Whether `coding` names gzip; RFC 9110 §8.4.1.3 keeps `x-gzip` as an alias.
+fn is_gzip(coding: &str) -> bool {
+    coding.eq_ignore_ascii_case("gzip") || coding.eq_ignore_ascii_case("x-gzip")
+}
+
+/// Whether a request's `Accept-Encoding` names gzip, and not to refuse it
+/// (`q=0`).
+fn accepts_gzip(headers: &HeaderMap) -> bool {
+    headers
+        .get_all(ACCEPT_ENCODING)
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .flat_map(|value| value.split(','))
+        .any(|offer| {
+            let (coding, weight) = offer.split_once(';').unwrap_or((offer, ""));
+            let refused = weight
+                .trim()
+                .strip_prefix("q=")
+                .and_then(|q| q.parse::<f32>().ok())
+                .is_some_and(|q| q <= 0.0);
+            is_gzip(coding.trim()) && !refused
+        })
+}
+
 /// Build the upstream URL and Host header value for a request.
 ///
 /// - In the plaintext-forward case, the request URI is absolute and the URL
@@ -1410,12 +1487,12 @@ enum Buffered {
     Oversized {
         tmp: tempfile::NamedTempFile,
         overflow: Bytes,
-        rest: Incoming,
+        rest: ProxyBody,
     },
 }
 
 /// The next data frame of an upstream body, skipping trailers.
-async fn next_data(body: &mut Incoming) -> Result<Option<Bytes>> {
+async fn next_data(body: &mut ProxyBody) -> Result<Option<Bytes>> {
     while let Some(frame) = tokio::time::timeout(UPSTREAM_IDLE_TIMEOUT, body.frame())
         .await
         .context("upstream body stalled")?
@@ -1434,7 +1511,7 @@ async fn next_data(body: &mut Incoming) -> Result<Option<Bytes>> {
 /// given, receives a copy of the body's first [`KEEPALIVE_HEAD`] bytes as
 /// they arrive; it fills while the body is still within any sane `ram_cap`.
 async fn collect_or_spill(
-    mut body: Incoming,
+    mut body: ProxyBody,
     url: &str,
     size_hint: Option<u64>,
     ram_cap: u64,
@@ -1467,7 +1544,7 @@ async fn collect_or_spill(
 /// Drain the rest of a body too large for RAM to a temp file, hashing as we
 /// go, and stop at `disk_cap`. `hasher` has already seen `prefix`.
 async fn spill_to_disk(
-    mut body: Incoming,
+    mut body: ProxyBody,
     url: &str,
     mut hasher: Sha256,
     prefix: Vec<u8>,
@@ -1861,6 +1938,20 @@ mod tests {
             HeaderValue::from_bytes(b"\xffzip").unwrap(),
         );
         assert!(content_encoding(&opaque).is_some());
+    }
+
+    #[test]
+    fn gzip_is_accepted_only_when_offered() {
+        let accepts = |value| {
+            let mut headers = HeaderMap::new();
+            headers.insert(ACCEPT_ENCODING, HeaderValue::from_static(value));
+            accepts_gzip(&headers)
+        };
+        assert!(!accepts_gzip(&HeaderMap::new()));
+        assert!(accepts("deflate, GZIP;q=0.5, br"));
+        assert!(accepts("x-gzip"));
+        assert!(!accepts("identity"));
+        assert!(!accepts("br, gzip; q=0.0"));
     }
 
     #[test]

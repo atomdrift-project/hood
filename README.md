@@ -47,6 +47,8 @@ In CI, prefix the command (`hood npm ci`), or wrap any proxy-aware tool with `ho
 
 ## How Hood decides
 
-Hood checks local filters, then queries [Atomdrift OpenHash](https://sha256.is/) by public package or SHA-256. Anything undecided is scanned on your machine. Suspicious verdicts, hostile verdicts, and scan errors fail closed.
+Hood checks local filters, then queries [Atomdrift OpenHash](https://sha256.is/) by public package or SHA-256. Anything undecided is scanned on your machine. By default, Hood warns and forwards suspicious downloads beyond S6, one step past the model’s recommended hostile cutoff. Hood blocks suspicious verdicts at S6 or stronger, suspicious verdicts without a calibrated score, hostile verdicts, and known malware. Downloads Hood cannot inspect are forwarded.
+
+Set `HOOD_BYPASS=0` to block all suspicious verdicts, `HOOD_BYPASS=2` to forward all suspicious verdicts with a warning, or `HOOD_BYPASS=3` to forward all verdicts.
 
 File contents never leave your machine, authenticated downloads stay local, and Hood sends no telemetry; set `HOOD_LOCAL=1` to skip OpenHash entirely. Each command gets an ephemeral proxy and a per-process CA, leaving your system trust store untouched.

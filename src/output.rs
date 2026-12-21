@@ -71,7 +71,7 @@ impl From<Theme> for Palette {
 pub enum Disposition {
     /// Verdict was Block; the body was withheld from the caller.
     Blocked,
-    /// Verdict was non-benign but policy let it through (`HOOD_BYPASS` active).
+    /// Verdict was non-benign and policy let it through.
     Forwarded,
 }
 
@@ -386,7 +386,7 @@ impl<'a> Evidence<'a> {
 pub(crate) struct Panel<'a> {
     /// The classification driving this panel. Benign is never rendered.
     pub(crate) classification: Classification,
-    /// Whether the body was withheld or forwarded under bypass.
+    /// Whether the body was withheld or forwarded under the active policy.
     pub(crate) disposition: Disposition,
     /// Effective policy in force, used to choose the bypass hint.
     pub(crate) policy: ScanPolicy,
@@ -661,12 +661,12 @@ fn wrap(text: &str, width: usize) -> Vec<String> {
 
 /// The closing line of a panel whose download went through anyway.
 fn write_allowed<W: Write>(w: &mut W, c: Palette, policy: ScanPolicy) -> io::Result<()> {
-    writeln!(
-        w,
-        "  {} {}",
-        fg(c.dim, "Allowed by"),
-        fg(c.accent, policy_tag(policy))
-    )
+    let policy = if policy == ScanPolicy::Standard {
+        "default policy"
+    } else {
+        policy_tag(policy)
+    };
+    writeln!(w, "  {} {}", fg(c.dim, "Allowed by"), fg(c.accent, policy))
 }
 
 /// The `instruction` line, then the command that follows it on its own line,
@@ -752,73 +752,6 @@ fn artifact_label(raw_url: &str) -> String {
     } else {
         short
     }
-}
-
-/// Context for a scan-error panel.
-///
-/// The scanner couldn't reach a verdict on
-/// *this specific payload* (trait load failed, cleave crashed, etc.). Separate
-/// from `Panel` because we have no classification, no probability, no traits.
-#[derive(Debug)]
-pub struct ScanErrorPanel<'a> {
-    /// URL the tool was about to fetch.
-    pub url: &'a str,
-    /// One-line summary of the underlying error.
-    pub error: &'a str,
-    /// Effective policy. Drives whether the panel is BLOCKED or FORWARDED
-    /// and which `HOOD_BYPASS` level is suggested.
-    pub policy: ScanPolicy,
-    /// Whether the body was withheld or forwarded under the active policy.
-    pub disposition: Disposition,
-    /// Shell-quoted reproducer for the bypass hint.
-    pub invocation: &'a str,
-}
-
-/// Render a scan-error panel to stderr.
-pub fn emit_scan_error(p: &ScanErrorPanel<'_>) {
-    to_stderr(
-        |w, c| write_scan_error_pretty(w, p, c),
-        |w| {
-            writeln!(
-                w,
-                "hood scan-error url={} policy={} disposition={} error={}",
-                ShownUrl(p.url),
-                policy_tag(p.policy),
-                p.disposition.verb(),
-                sanitize(p.error),
-            )
-        },
-    );
-}
-
-fn write_scan_error_pretty<W: Write>(
-    w: &mut W,
-    p: &ScanErrorPanel<'_>,
-    c: Palette,
-) -> io::Result<Heading> {
-    writeln!(w, "  {}", fg_bold(c.suspicious, "Scan failed"))?;
-    if !p.invocation.contains("://") {
-        writeln!(w, "  {}", fg(c.text, &ShownUrl(p.url).to_string()))?;
-    }
-    writeln!(w)?;
-    writeln!(
-        w,
-        "  {} {}",
-        fg(c.dim, "Error:"),
-        fg(c.text, sanitize(p.error).as_ref())
-    )?;
-    writeln!(w)?;
-    match p.disposition {
-        Disposition::Forwarded => write_allowed(w, c, p.policy)?,
-        // The lowest level that lets this through.
-        Disposition::Blocked => {
-            write_command_hint(w, c, "To download anyway:", "HOOD_BYPASS=1", p.invocation)?;
-        }
-    }
-    Ok(Heading {
-        word: p.disposition.header(),
-        color: c.suspicious,
-    })
 }
 
 /// Context for an unscanned-download panel.
@@ -985,8 +918,8 @@ fn write_failsafe_pretty<W: Write>(
 
 const fn policy_tag(p: ScanPolicy) -> &'static str {
     match p {
+        ScanPolicy::Standard => "default",
         ScanPolicy::Strict => "HOOD_BYPASS=0",
-        ScanPolicy::AllowErrors => "HOOD_BYPASS=1",
         ScanPolicy::AllowSuspicious => "HOOD_BYPASS=2",
         ScanPolicy::Bypass => "HOOD_BYPASS=3",
     }
@@ -1204,7 +1137,7 @@ mod tests {
         let s = pretty(&p);
         assert!(s.contains("── Atomdrift Hood · BLOCKED ──"), "{s}");
         assert!(
-            s.contains("  Likely malware (99% confidence), found by local analysis\n"),
+            s.contains("  Likely malware (91% confidence), found by local analysis\n"),
             "{s}"
         );
         // The command names what was fetched; the redirect target is noise.
@@ -1386,7 +1319,7 @@ mod tests {
         let s = pretty(&p);
         assert!(
             s.contains(
-                "  Likely malware (99% confidence), found by local analysis and threat feeds\n"
+                "  Likely malware (91% confidence), found by local analysis and threat feeds\n"
             ),
             "{s}"
         );
@@ -1469,7 +1402,7 @@ mod tests {
             let s = pretty(&p);
             assert!(
                 s.contains(&format!(
-                    "  Likely malware (99% confidence), found by local analysis and {origin}\n"
+                    "  Likely malware (91% confidence), found by local analysis and {origin}\n"
                 )),
                 "{s}"
             );
@@ -1635,20 +1568,20 @@ mod tests {
                 Classification::Hostile,
                 Level::At(3000),
                 Some(6000),
-                "  Likely malware (82% confidence), found by local analysis\n",
+                "  Likely malware (89% confidence), found by local analysis\n",
             ),
             (
                 Classification::Suspicious,
                 Level::At(12000),
                 Some(6000),
-                "  Possible malware (37% confidence), found by local analysis\n",
+                "  Possible malware (67% confidence), found by local analysis\n",
             ),
             // A bundle that names no cutoff reads against scan's default.
             (
                 Classification::Suspicious,
                 Level::At(500),
                 None,
-                "  Possible malware (82% confidence), found by local analysis\n",
+                "  Possible malware (17% confidence), found by local analysis\n",
             ),
             (
                 Classification::Hostile,
@@ -1697,6 +1630,37 @@ mod tests {
     }
 
     #[test]
+    fn default_policy_shows_suspicious_download_was_forwarded() {
+        let p = Panel {
+            basis: Basis::Local {
+                probability: 0.41,
+                level: Level::At(233),
+                default_fpr: Some(25),
+                traits: &[],
+                reasons: &[],
+            },
+            ..local(
+                &[],
+                Classification::Suspicious,
+                Disposition::Forwarded,
+                ScanPolicy::default(),
+            )
+        };
+        let s = pretty(&p);
+        assert!(s.contains("FORWARDED"), "{s}");
+        assert!(s.contains("Possible malware (30% confidence)"), "{s}");
+        assert!(s.contains("Allowed by default policy"), "{s}");
+        assert!(!s.contains("HOOD_BYPASS"), "{s}");
+
+        let line = plain(&p);
+        assert!(
+            line.starts_with("hood forward verdict=suspicious "),
+            "{line}"
+        );
+        assert!(line.contains(" policy=default"), "{line}");
+    }
+
+    #[test]
     fn failsafe_pretty_mentions_policy_and_reason() {
         let s = framed(200, |w, c| {
             write_failsafe_pretty(w, ScanPolicy::Bypass, "load scan model: not found", c)
@@ -1732,25 +1696,6 @@ mod tests {
             "hood warning reason=local-analyzer-unavailable error=load scan analyzer: parsing config.json: invalid type: null\u{fffd}forged\n"
         );
         assert_eq!(line.lines().count(), 1);
-    }
-
-    #[test]
-    fn scan_error_pretty_suggests_hood_bypass_1() {
-        let p = ScanErrorPanel {
-            url: "https://x/install.sh",
-            error: "trait load failed: ...",
-            policy: ScanPolicy::Strict,
-            disposition: Disposition::Blocked,
-            invocation: "curl -fsSL https://x/install.sh",
-        };
-        let s = framed(200, |w, c| write_scan_error_pretty(w, &p, c));
-        assert!(s.contains("BLOCKED"), "{s}");
-        assert!(s.contains("  Scan failed\n"), "{s}");
-        assert!(s.contains("  Error: trait load failed"), "{s}");
-        assert!(
-            s.contains("To download anyway:\n  HOOD_BYPASS=1 curl -fsSL https://x/install.sh\n"),
-            "{s}"
-        );
     }
 
     /// Widths of a framed panel's two rules, and of its widest body line.
@@ -1848,20 +1793,6 @@ mod tests {
     fn human_sizes_use_one_decimal() {
         assert_eq!(human_size(512 * 1024 * 1024), "512.0 MB");
         assert_eq!(human_size(2 * 1024 * 1024 * 1024), "2.0 GB");
-    }
-
-    #[test]
-    fn scan_error_pretty_shows_active_when_forwarded() {
-        let p = ScanErrorPanel {
-            url: "https://x/install.sh",
-            error: "trait load failed: ...",
-            policy: ScanPolicy::AllowErrors,
-            disposition: Disposition::Forwarded,
-            invocation: "curl -fsSL https://x/install.sh",
-        };
-        let s = framed(200, |w, c| write_scan_error_pretty(w, &p, c));
-        assert!(s.contains("FORWARDED"));
-        assert!(s.contains("  Allowed by HOOD_BYPASS=1\n"), "{s}");
     }
 
     #[test]

@@ -9,7 +9,7 @@
 //! answered within `HEDGE` of the download finishing.
 
 use std::ops::ControlFlow;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
@@ -19,7 +19,7 @@ use bytes::Bytes;
 use scan::Analyzer;
 use scan::bloom_repo::{Decision, Lookup};
 use scan::engine::ScanResult;
-use scan::model::Classification;
+use scan::model::{Classification, FprSelection, Level};
 use tokio::sync::OnceCell;
 
 use crate::beamline;
@@ -61,7 +61,7 @@ pub enum BlockReason {
     Hostile,
     /// Scanner classified the payload as suspicious (and policy blocks those).
     Suspicious,
-    /// Scanner returned an unexpected error and policy is fail-closed.
+    /// Scanner returned a classification hood does not recognize.
     ScanError(String),
 }
 
@@ -196,25 +196,20 @@ impl Scanner for AllowAll {
     }
 }
 
-/// Policy for how non-benign verdicts and scan errors are handled when
-/// forwarding through the proxy.
+/// Policy for how non-benign verdicts are handled when forwarding through
+/// the proxy.
 ///
-/// Hood always *scans* and always *emits a panel* for non-allow paths — this
-/// policy controls only whether the body is then forwarded to the caller.
-///
-/// The four levels form a strict ladder: each higher tier passes everything
-/// the previous tier did, plus one more class of payload. The order tracks
-/// trust: scan errors are "we couldn't tell," suspicious is "the model
-/// thinks something is off," hostile is "we're confident this is bad."
+/// Hood emits a panel for non-benign verdicts under every policy. The policy
+/// controls whether the body is forwarded. Payloads that cannot be scanned,
+/// such as corrupt archives, are always forwarded.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ScanPolicy {
-    /// Block everything non-benign, including scan errors. Default.
+    /// Forward suspicious results beyond the model's S6 cutoff.
     #[default]
+    Standard,
+    /// Block suspicious and hostile.
     Strict,
-    /// Forward when the scanner errors out on a payload (e.g. uninspectable
-    /// encoding, malformed payload). Block hostile and suspicious classifications.
-    AllowErrors,
-    /// Forward errors and suspicious; block hostile only.
+    /// Forward suspicious; block hostile only.
     AllowSuspicious,
     /// Forward everything. Hood still logs every non-benign payload, but the
     /// blocking decision is deferred to whoever reads the panel.
@@ -601,7 +596,7 @@ impl AtomScanner {
             }
             return None;
         };
-        let verdict = verdict_from(classification, self.policy);
+        let verdict = verdict_from(classification, self.policy, assessment.calibrated_level());
         let disposition = verdict.disposition();
         tracing::debug!(
             url = %ShownUrl(url),
@@ -796,7 +791,12 @@ impl AtomScanner {
             );
             return self.pass(url, result.probability);
         }
-        let verdict = verdict_from(result.classification, self.policy);
+        let default_fpr = result.fpr_policy.map(|policy| policy.default_fpr);
+        let verdict = verdict_from(
+            result.classification,
+            self.policy,
+            default_fpr.map(|cutoff| (result.level, cutoff)),
+        );
         let disposition = verdict.disposition();
         tracing::debug!(
             url = %ShownUrl(url),
@@ -821,7 +821,7 @@ impl AtomScanner {
             basis: crate::output::Basis::Local {
                 probability: result.probability,
                 level: result.level,
-                default_fpr: result.fpr_policy.map(|policy| policy.default_fpr),
+                default_fpr,
                 traits: &result.top_findings,
                 reasons,
             },
@@ -852,26 +852,17 @@ impl AtomScanner {
         Verdict::Allow
     }
 
-    /// Decide a payload hood could not judge, for the reason `error`, under
-    /// the active policy, and show why.
+    /// Forward a payload hood could not judge, for the reason `error`.
+    ///
+    /// Hood withholds only malware. A body it cannot parse (a truncated or
+    /// corrupt archive, an error page served under a package's name) is the
+    /// client's to reject, and it should see exactly what the server sent.
     fn scan_error(&self, url: &str, error: &str) -> Verdict {
-        let verdict = if policy_allows_error(self.policy) {
-            Verdict::Allow
-        } else {
-            Verdict::Block(BlockReason::ScanError(error.to_owned()))
-        };
-        let disposition = verdict.disposition();
+        tracing::debug!(url = %ShownUrl(url), error, "could not scan; forwarding");
         if let Some(status) = &self.status {
-            status.record_error(disposition);
+            status.record_error(Disposition::Forwarded);
         }
-        crate::output::emit_scan_error(&crate::output::ScanErrorPanel {
-            url,
-            error,
-            policy: self.policy,
-            disposition,
-            invocation: &self.invocation,
-        });
-        verdict
+        Verdict::Allow
     }
 }
 
@@ -1129,16 +1120,25 @@ pub(crate) fn hex(bytes: &[u8]) -> String {
     out
 }
 
-/// Apply [`ScanPolicy`] to a classification. Pulled out of [`AtomScanner`]
-/// so the decision matrix is testable without loading a real model.
-///
-/// Scan errors (the analyzer-returned-Err branch) are handled separately by
-/// `policy_allows_error`; this function only sees successful classifications.
-fn verdict_from(classification: Classification, policy: ScanPolicy) -> Verdict {
+/// The default blocking cutoff, one preset looser than the model's hostile cutoff (S5).
+const DEFAULT_BLOCK_CUTOFF: FprSelection = FprSelection::Preset(6);
+
+/// Apply [`ScanPolicy`] to a classification and its model-calibrated level, if available.
+fn verdict_from(
+    classification: Classification,
+    policy: ScanPolicy,
+    calibrated_level: Option<(Level, u16)>,
+) -> Verdict {
     match (classification, policy) {
         (_, ScanPolicy::Bypass)
         | (Classification::Benign, _)
         | (Classification::Suspicious, ScanPolicy::AllowSuspicious) => Verdict::Allow,
+        (Classification::Suspicious, ScanPolicy::Standard)
+            if matches!(calibrated_level, Some((Level::At(level), cutoff))
+                if level > DEFAULT_BLOCK_CUTOFF.resolve(Some(cutoff))) =>
+        {
+            Verdict::Allow
+        }
         // Block paths.
         (Classification::Hostile, _) => Verdict::Block(BlockReason::Hostile),
         (Classification::Suspicious, _) => Verdict::Block(BlockReason::Suspicious),
@@ -1150,12 +1150,29 @@ fn verdict_from(classification: Classification, policy: ScanPolicy) -> Verdict {
     }
 }
 
-/// True when the active policy lets a scan-error payload through.
-const fn policy_allows_error(policy: ScanPolicy) -> bool {
-    matches!(
-        policy,
-        ScanPolicy::AllowErrors | ScanPolicy::AllowSuspicious | ScanPolicy::Bypass,
-    )
+/// The name a payload is judged under once the name its URL gives has failed.
+///
+/// cleave picks a decoder by extension, and fails rather than sniffs when the
+/// bytes are not what the name says: an error page served as `.tar.zst`, or a
+/// script named for an archive. With no extension, cleave judges the bytes by
+/// their content, so a misleading name cannot carry a payload past analysis.
+const UNTYPED_NAME: &str = "payload";
+
+/// A hard link to the spill file at `path` with no extension, for
+/// [`UNTYPED_NAME`]'s second look; removed when dropped.
+///
+/// # Errors
+///
+/// When the link cannot be made beside the spill file.
+fn untyped_alias(path: &Path) -> Result<tempfile::TempPath> {
+    let name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .and_then(|name| name.split('.').next())
+        .context("spill file has no name")?;
+    let alias = path.with_file_name(format!("{name}-untyped"));
+    std::fs::hard_link(path, &alias).context("link spill file for an untyped scan")?;
+    tempfile::TempPath::try_from_path(alias).context("own the untyped link")
 }
 
 #[async_trait::async_trait]
@@ -1183,7 +1200,11 @@ impl Scanner for AtomScanner {
         };
         let name = url.clone();
         self.decide(&url, disclosure, early, &sha256, move |analyzer| {
-            analyzer.scan_bytes(body.into(), &name)
+            analyzer.scan_bytes(body.to_vec(), &name).or_else(|typed| {
+                analyzer
+                    .scan_bytes(body.into(), UNTYPED_NAME)
+                    .with_context(|| format!("{typed:#}"))
+            })
         })
         .await
     }
@@ -1198,7 +1219,12 @@ impl Scanner for AtomScanner {
         } = req;
         let name = url.clone();
         self.decide(&url, disclosure, early, &sha256, move |analyzer| {
-            analyzer.scan_file(&path, &name)
+            analyzer.scan_file(&path, &name).or_else(|typed| {
+                let untyped = untyped_alias(&path).with_context(|| format!("{typed:#}"))?;
+                analyzer
+                    .scan_file(&untyped, &name)
+                    .with_context(|| format!("{typed:#}"))
+            })
         })
         .await
     }
@@ -1602,7 +1628,7 @@ mod tests {
             ),
             (
                 "hostile",
-                ScanPolicy::AllowErrors,
+                ScanPolicy::AllowSuspicious,
                 Verdict::Block(BlockReason::Hostile),
             ),
             ("suspicious", ScanPolicy::AllowSuspicious, Verdict::Allow),
@@ -1630,6 +1656,51 @@ mod tests {
             assert!(requests[0].starts_with("GET /v1/lookup?sha256="));
             assert!(!requests[0].contains("private"));
             assert!(!requests[0].contains("secret"));
+        }
+    }
+
+    #[tokio::test]
+    async fn default_policy_uses_beamline_calibration_from_fresh_and_cached_assessments() {
+        use beamline::test_support::{cached_client, server};
+        let tmp = tempfile::tempdir().unwrap();
+        for (fires_at, cutoff, label, expected) in [
+            (50, Some(25), None, Verdict::Block(BlockReason::Suspicious)),
+            (233, Some(25), None, Verdict::Allow),
+            (233, None, None, Verdict::Block(BlockReason::Suspicious)),
+            (
+                233,
+                Some(25),
+                Some("bad"),
+                Verdict::Block(BlockReason::Suspicious),
+            ),
+            (233, Some(-1), None, Verdict::Block(BlockReason::Suspicious)),
+        ] {
+            let cache = tempfile::tempdir().unwrap();
+            let body = b"artifact bytes of a private release tarball";
+            let response = serde_json::json!({
+                "status": "analyzed", "severity": "suspicious", "sha256": hex(&sha_of(body)),
+                "fires_at": fires_at, "cutoff": cutoff, "label": label,
+            });
+            let mock = server(vec![(200, vec![response.to_string()])]).await;
+            for _ in 0..2 {
+                let scanner = test_scanner(
+                    Some(cached_client(&mock.url, cache.path())),
+                    None,
+                    tmp.path().into(),
+                    ScanPolicy::default(),
+                );
+                let verdict = scanner
+                    .scan(request(
+                        PUBLIC_URL,
+                        Disclosure::Digest,
+                        Anticipated::default(),
+                        body,
+                    ))
+                    .await;
+                assert_eq!(verdict, expected, "{response}");
+                assert!(scanner.analyzer.get().is_none());
+            }
+            assert_eq!(mock.requests.lock().unwrap().len(), 1);
         }
     }
 
@@ -1805,7 +1876,7 @@ mod tests {
             (200, r#"{"status":"unanalyzed","severity":"unknown"}"#),
             (200, r#"{"state":"analyzing"}"#),
         ] {
-            for policy in [ScanPolicy::Strict, ScanPolicy::AllowErrors] {
+            for policy in [ScanPolicy::Strict, ScanPolicy::AllowSuspicious] {
                 let mock = server(vec![(status, vec![response.into()])]).await;
                 let scanner = test_scanner(
                     Some(beamline::Client::new(&mock.url, None).unwrap()),
@@ -1899,21 +1970,41 @@ mod tests {
         assert_eq!(summary.hostile_blocked, 1);
     }
 
+    /// Hood withholds malware, not what it cannot parse: under every policy
+    /// an uninspectable payload goes to the client as the server sent it.
     #[test]
-    fn per_payload_scan_errors_still_obey_policy() {
+    fn per_payload_scan_errors_forward_under_every_policy() {
         let tmp = tempfile::tempdir().unwrap();
-        let strict = test_scanner(None, None, tmp.path().into(), ScanPolicy::Strict);
-        assert!(matches!(
-            strict.uninspectable("https://x/a.tgz", "unexpected gzip encoding"),
-            Verdict::Block(BlockReason::ScanError(_))
-        ));
-        assert!(!strict.analyzer_warned.load(Ordering::Relaxed));
+        for policy in [
+            ScanPolicy::Standard,
+            ScanPolicy::Strict,
+            ScanPolicy::AllowSuspicious,
+            ScanPolicy::Bypass,
+        ] {
+            let scanner = test_scanner(None, None, tmp.path().into(), policy);
+            assert_eq!(
+                scanner.uninspectable("https://x/a.tgz", "unexpected br encoding"),
+                Verdict::Allow
+            );
+            assert!(!scanner.analyzer_warned.load(Ordering::Relaxed));
+            let summary = scanner.status.as_ref().unwrap().snapshot();
+            assert_eq!(summary.errors_forwarded, 1);
+            assert_eq!(summary.blocked(), 0);
+        }
+    }
 
-        let allow_errors = test_scanner(None, None, tmp.path().into(), ScanPolicy::AllowErrors);
-        assert_eq!(
-            allow_errors.uninspectable("https://x/a.tgz", "unexpected gzip encoding"),
-            Verdict::Allow
-        );
+    #[test]
+    fn untyped_alias_drops_every_extension_and_is_removed_on_drop() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("hood-abc123.pkg.tar.zst");
+        std::fs::write(&path, b"Not Found").unwrap();
+        let alias = untyped_alias(&path).unwrap();
+        assert_eq!(alias.file_name().unwrap(), "hood-abc123-untyped");
+        assert_eq!(std::fs::read(&alias).unwrap(), b"Not Found");
+        let kept = alias.to_path_buf();
+        drop(alias);
+        assert!(!kept.exists());
+        assert!(path.exists(), "the spill file itself stays");
     }
 
     #[tokio::test]
@@ -2237,36 +2328,61 @@ mod tests {
     // ----- verdict matrix --------------------------------------------------
 
     #[test]
-    fn strict_policy_blocks_everything_non_benign() {
+    fn default_policy_forwards_only_suspicion_beyond_s6() {
+        let policy = ScanPolicy::default();
+        for (calibrated_level, expected) in [
+            (
+                Some((Level::At(49), 25)),
+                Verdict::Block(BlockReason::Suspicious),
+            ),
+            (
+                Some((Level::At(50), 25)),
+                Verdict::Block(BlockReason::Suspicious),
+            ),
+            (Some((Level::At(51), 25)), Verdict::Allow),
+            (
+                Some((Level::At(140), 100)),
+                Verdict::Block(BlockReason::Suspicious),
+            ),
+            (Some((Level::At(233), 25)), Verdict::Allow), // 30% confidence
+            (
+                Some((Level::Manual, 25)),
+                Verdict::Block(BlockReason::Suspicious),
+            ),
+            (
+                Some((Level::Clean, 25)),
+                Verdict::Block(BlockReason::Suspicious),
+            ),
+            (None, Verdict::Block(BlockReason::Suspicious)),
+        ] {
+            assert_eq!(
+                verdict_from(Classification::Suspicious, policy, calibrated_level),
+                expected,
+                "{calibrated_level:?}",
+            );
+        }
         assert_eq!(
-            verdict_from(Classification::Benign, ScanPolicy::Strict),
-            Verdict::Allow,
-        );
-        assert_eq!(
-            verdict_from(Classification::Suspicious, ScanPolicy::Strict),
-            Verdict::Block(BlockReason::Suspicious),
-        );
-        assert_eq!(
-            verdict_from(Classification::Hostile, ScanPolicy::Strict),
+            verdict_from(Classification::Hostile, policy, Some((Level::At(233), 25))),
             Verdict::Block(BlockReason::Hostile),
         );
     }
 
     #[test]
-    fn allow_errors_blocks_suspicious_and_hostile() {
-        // AllowErrors changes nothing about classification verdicts — it only
-        // affects what happens when the scanner *itself* errors out. So the
-        // matrix for AllowErrors matches Strict at this layer.
+    fn strict_policy_blocks_everything_non_benign() {
         assert_eq!(
-            verdict_from(Classification::Benign, ScanPolicy::AllowErrors),
+            verdict_from(Classification::Benign, ScanPolicy::Strict, None),
             Verdict::Allow,
         );
         assert_eq!(
-            verdict_from(Classification::Suspicious, ScanPolicy::AllowErrors),
+            verdict_from(
+                Classification::Suspicious,
+                ScanPolicy::Strict,
+                Some((Level::At(233), 25))
+            ),
             Verdict::Block(BlockReason::Suspicious),
         );
         assert_eq!(
-            verdict_from(Classification::Hostile, ScanPolicy::AllowErrors),
+            verdict_from(Classification::Hostile, ScanPolicy::Strict, None),
             Verdict::Block(BlockReason::Hostile),
         );
     }
@@ -2274,15 +2390,19 @@ mod tests {
     #[test]
     fn allow_suspicious_blocks_only_hostile() {
         assert_eq!(
-            verdict_from(Classification::Benign, ScanPolicy::AllowSuspicious),
+            verdict_from(Classification::Benign, ScanPolicy::AllowSuspicious, None),
             Verdict::Allow,
         );
         assert_eq!(
-            verdict_from(Classification::Suspicious, ScanPolicy::AllowSuspicious),
+            verdict_from(
+                Classification::Suspicious,
+                ScanPolicy::AllowSuspicious,
+                None
+            ),
             Verdict::Allow,
         );
         assert_eq!(
-            verdict_from(Classification::Hostile, ScanPolicy::AllowSuspicious),
+            verdict_from(Classification::Hostile, ScanPolicy::AllowSuspicious, None),
             Verdict::Block(BlockReason::Hostile),
         );
     }
@@ -2295,18 +2415,10 @@ mod tests {
             Classification::Hostile,
         ] {
             assert_eq!(
-                verdict_from(c, ScanPolicy::Bypass),
+                verdict_from(c, ScanPolicy::Bypass, None),
                 Verdict::Allow,
                 "bypass must allow {c:?}",
             );
         }
-    }
-
-    #[test]
-    fn policy_allows_error_ladder() {
-        assert!(!policy_allows_error(ScanPolicy::Strict));
-        assert!(policy_allows_error(ScanPolicy::AllowErrors));
-        assert!(policy_allows_error(ScanPolicy::AllowSuspicious));
-        assert!(policy_allows_error(ScanPolicy::Bypass));
     }
 }

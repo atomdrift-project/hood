@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail};
-use scan::model::Classification;
+use scan::model::{Classification, Level};
 use serde::{Deserialize, Serialize};
 
 use crate::beamline_cache::Cache;
@@ -40,12 +40,39 @@ pub(crate) struct Assessment {
     status: Status,
     severity: Severity,
     sha256: Option<String>,
+    #[serde(
+        default,
+        deserialize_with = "optional_metadata",
+        skip_serializing_if = "Option::is_none"
+    )]
+    fires_at: Option<Level>,
+    #[serde(
+        default,
+        deserialize_with = "optional_metadata",
+        skip_serializing_if = "Option::is_none"
+    )]
+    cutoff: Option<u16>,
+    #[serde(
+        default,
+        deserialize_with = "optional_metadata",
+        skip_serializing_if = "Option::is_none"
+    )]
+    label: Option<String>,
     #[serde(default)]
     pub(crate) findings: Vec<Finding>,
     pub(crate) reason: Option<String>,
     pub(crate) engine_version: Option<String>,
     /// When Beamline analyzed the bytes, RFC 3339.
     pub(crate) analyzed_at: Option<String>,
+}
+
+// Optional policy metadata must not invalidate a settled Beamline verdict.
+fn optional_metadata<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: serde::de::DeserializeOwned,
+{
+    serde_json::Value::deserialize(deserializer).map(|value| serde_json::from_value(value).ok())
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -98,6 +125,14 @@ enum Severity {
 }
 
 impl Assessment {
+    /// The model's level and recommended cutoff, for an assessment Hood can grade by confidence.
+    pub(crate) fn calibrated_level(&self) -> Option<(Level, u16)> {
+        if self.label.as_deref() == Some("bad") {
+            return None;
+        }
+        Some((self.fires_at?, self.cutoff?))
+    }
+
     /// The verdict, only if it is a finished analysis of exactly `sha256`, and
     /// more than an outside citation; see [`Self::cited_only`].
     pub(crate) fn classification(&self, sha256: &str) -> Option<Classification> {

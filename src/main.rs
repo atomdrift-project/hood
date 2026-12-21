@@ -709,26 +709,30 @@ fn tool_names() -> String {
         .join(", ")
 }
 
-/// Map the `HOOD_BYPASS` env var to a policy. The ladder is strict — each
-/// higher level passes everything the previous one did, plus one more class
-/// of payload:
+/// Map the `HOOD_BYPASS` env var to a policy:
 ///
-/// - unset or `0` → `Strict` (block scan errors, suspicious, hostile)
-/// - `1` → `AllowErrors` (forward on scanner failure; still block verdicts)
-/// - `2` → `AllowSuspicious` (forward errors + suspicious; block hostile)
+/// - unset or empty → `Standard` (forward suspicious beyond S6)
+/// - `0` or `1` → `Strict` (block suspicious and hostile)
+/// - `2` → `AllowSuspicious` (forward suspicious; block hostile)
 /// - `3` → `Bypass` (forward everything)
+///
+/// `1` once forwarded payloads hood could not scan. Those are now always
+/// forwarded, so it is read as `0`, and scripts that set it keep working.
 ///
 /// Any other value falls back to `Strict` with a WARN so typos don't silently
 /// downgrade protection.
 fn resolve_policy() -> ScanPolicy {
-    match std::env::var("HOOD_BYPASS").ok().as_deref() {
-        None | Some("" | "0") => ScanPolicy::Strict,
-        Some("1") => ScanPolicy::AllowErrors,
+    let Some(value) = std::env::var_os("HOOD_BYPASS") else {
+        return ScanPolicy::default();
+    };
+    match value.to_str() {
+        Some("") => ScanPolicy::default(),
+        Some("0" | "1") => ScanPolicy::Strict,
         Some("2") => ScanPolicy::AllowSuspicious,
         Some("3") => ScanPolicy::Bypass,
-        Some(other) => {
+        _ => {
             tracing::warn!(
-                value = other,
+                ?value,
                 "HOOD_BYPASS set to unrecognized value; defaulting to strict",
             );
             ScanPolicy::Strict

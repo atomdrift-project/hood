@@ -21,7 +21,8 @@ All notable changes to hood. Versions follow [semantic versioning](https://semve
 - Verdicts that can block are cached for five minutes, not thirty days, so corrected false positives stop hurting.
 - Large compressed downloads such as `feed.json.gz` are scanned as what they contain, not just as gzip.
 - Nuitka 4 one-file programs are now unpacked; their bundled code went unscanned.
-- With `GOPROXY=direct`, hood now says up front that vanity import paths will fail, and warns once, not per request, when a client rejects its CA.
+- With `GOPROXY=direct`, hood now warns at startup that vanity import paths such as golang.org/x will fail.
+- A client that rejects hood's CA is now reported once, not on every request.
 
 ## 0.9.0 (2026-12-15)
 

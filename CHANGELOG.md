@@ -4,9 +4,16 @@ All notable changes to hood. Versions follow [semantic versioning](https://semve
 
 ## 1.1.0 (2026-12-22)
 
+### Security
+
+- A crafted NSIS installer could overflow the scanner's stack; string expansion no longer recurses.
+- An encrypted Office file could demand an absurd allocation through `keyBits`; only real AES key sizes are accepted now.
+- Small hostile PyInstaller, Nuitka, PDF, pickle and Mach-O files could burn excessive time or memory; that work is now bounded.
+
 ### Features
 
 - The embedded scanner moves to atomscan 3.2, unpacking compressed JavaScript payloads and carving crontab, systemd and desktop scripts.
+- Base64, hex and Base85 blobs hidden in SVG and JSON files are now exposed to detection rules.
 
 ### Fixes
 
@@ -14,6 +21,9 @@ All notable changes to hood. Versions follow [semantic versioning](https://semve
 - Withhold only malware: unparseable downloads pass through untouched instead of returning 451 and stalling `pacman` mirrors.
 - Judge downloads by content rather than filename, so a script named `x.tar.zst` cannot dodge analysis.
 - `HOOD_BYPASS=1` now matches zero, since scan errors are always forwarded anyway.
+- PHP and batch files can no longer hide behind a forged signature or leading binary junk.
+- Pickle payloads hidden behind octal escapes, surplus arguments or piles of decoys are now found.
+- Multi-line UTF-16 strings in Windows and .NET binaries are no longer dropped, so embedded scripts surface.
 
 ## 1.0.0 (2026-12-20)
 

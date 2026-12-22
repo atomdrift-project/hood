@@ -2,14 +2,18 @@
 
 All notable changes to hood. Versions follow [semantic versioning](https://semver.org/spec/v2.0.0.html).
 
-## Unreleased
+## 1.1.0 (2026-12-22)
+
+### Features
+
+- The embedded scanner moves to atomscan 3.2, unpacking compressed JavaScript payloads and carving crontab, systemd and desktop scripts.
 
 ### Fixes
 
-- Hood now warns and forwards suspicious downloads beyond the model’s S6 cutoff by default. Set `HOOD_BYPASS=0` to block all suspicious downloads.
-- Hood now withholds only malware. A download it cannot parse (a mirror's 404 page under a `.pkg.tar.zst` name, a corrupt archive, an odd encoding) reaches the client as the server sent it, instead of a 451 "Scan failed" that stopped pacman from trying the next mirror.
-- A body that is not what its extension says is now judged by its content, so naming a script `x.tar.zst` cannot slip it past analysis.
-- `HOOD_BYPASS=1` is now the same as `0`: the scan errors it used to let through are always let through.
+- Warn and forward low-grade suspicious downloads past the S6 cutoff by default; `HOOD_BYPASS=0` still blocks them.
+- Withhold only malware: unparseable downloads pass through untouched instead of returning 451 and stalling `pacman` mirrors.
+- Judge downloads by content rather than filename, so a script named `x.tar.zst` cannot dodge analysis.
+- `HOOD_BYPASS=1` now matches zero, since scan errors are always forwarded anyway.
 
 ## 1.0.0 (2026-12-20)
 

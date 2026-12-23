@@ -48,7 +48,7 @@ Once installed: restart your shell to activate the shims; `hood uninstall` remov
 
 Only fetches are inspected; `npm test` and `cargo build` run untouched. npm, pnpm, Yarn, and Bun installs skip lifecycle scripts unless you opt in.
 
-Where `sudo` resets `PATH`, as it does on Debian, `sudo apt install` skips Hood. Name it instead: `sudo "$(command -v hood)" apt install <package>`.
+Where `sudo` resets `PATH`, as it does on Debian, `sudo apt install` skips these wrappers. `hood install --apt` has apt itself check packages with Hood, unattended upgrades included. To skip it once: `sudo HOOD_BYPASS=3 apt install <package>`.
 
 In CI, prefix the command (`hood npm ci`), or wrap any proxy-aware tool with `hood exec -- <command>`. Use `hood rules` to inspect or update rules, and `hood check` to scan a script from stdin.
 

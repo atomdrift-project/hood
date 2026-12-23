@@ -40,7 +40,10 @@ if [ "${HOOD_NO_UPDATE-}" != 1 ] &&
         echo "hood: could not update its rules; checking with the installed ones" >&2
 fi
 
-printf '%s\n' "$packages" | run_hood 600 scan --files-from -
+# Enough for a slow computer's largest upgrade. Hood keeps to the limit itself,
+# so that a block it has found still counts; `timeout` is for a hood that hangs.
+limit=$((600 + 5 * $(printf '%s\n' "$packages" | wc -l)))
+printf '%s\n' "$packages" | run_hood $((limit + 60)) scan --time-limit "$limit" --files-from -
 status=$?
 case $status in
 0) ;;

@@ -448,7 +448,11 @@ mod tests {
         ];
         let (went_on, printed) = rig.apt("/one.deb\n/two words.deb\n", &env);
         assert!(went_on, "{printed}");
-        assert!(printed.contains("ran: scan --files-from -\n/one.deb\n/two words.deb\n"));
+        assert!(
+            printed
+                .contains("ran: scan --time-limit 610 --files-from -\n/one.deb\n/two words.deb\n"),
+            "{printed}"
+        );
         assert!(!printed.contains("mallory"), "{printed}");
         for kept in ["HOOD_LOCAL=1", "HOOD_BYPASS=2", "HOOD_NO_UPDATE=1"] {
             assert!(printed.contains(kept), "{kept}: {printed}");

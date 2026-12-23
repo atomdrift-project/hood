@@ -5,10 +5,11 @@ use std::ffi::OsString;
 use std::io::{Read, Write};
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Duration;
 
 use anyhow::{Context, Result};
 use clap::{CommandFactory, FromArgMatches, Parser, Subcommand, ValueEnum};
-use futures_util::StreamExt as _;
+use futures_util::{Stream, StreamExt as _};
 use hood::go_bridge::GoBridge;
 use hood::proxy::{Config, Proxy};
 use hood::scanner::{
@@ -116,15 +117,22 @@ enum Command {
     /// Scan files already on this computer, such as a package before you
     /// install it: exit 0 when all pass, 77 when any is blocked, and 70 when
     /// none is but one could not be checked.
-    Scan {
-        /// Files to scan.
-        #[arg(required_unless_present = "files_from", value_name = "FILE")]
-        files: Vec<PathBuf>,
-        /// Also scan the files named in LIST, one path per line; `-` reads
-        /// the list from stdin.
-        #[arg(long, value_name = "LIST")]
-        files_from: Option<PathBuf>,
-    },
+    Scan(ScanArgs),
+}
+
+#[derive(Debug, clap::Args)]
+struct ScanArgs {
+    /// Files to scan.
+    #[arg(required_unless_present = "files_from", value_name = "FILE")]
+    files: Vec<PathBuf>,
+    /// Also scan the files named in LIST, one path per line; `-` reads the
+    /// list from stdin.
+    #[arg(long, value_name = "LIST")]
+    files_from: Option<PathBuf>,
+    /// Stop after SECONDS. Files not judged by then could not be checked; one
+    /// already blocked still makes the exit status 77.
+    #[arg(long, value_name = "SECONDS")]
+    time_limit: Option<u64>,
 }
 
 /// `hood rules` actions. Rules are every source a check reads: cleave's traits,
@@ -282,19 +290,7 @@ async fn run(command: Command, verbose: bool) -> Result<i32> {
             .await??;
             return Ok(0);
         }
-        Action::Version => {
-            // The rules a check would use right now, as a check decides them —
-            // minus the refresh, because `version` reports and does not fetch.
-            hood::scanner::select_rules();
-            scan::traits_repo::prepare_runtime_env();
-            // Loads the rule engines to count them: off the async runtime.
-            let report = tokio::task::spawn_blocking(|| {
-                cleave::version_report("hood", env!("CARGO_PKG_VERSION"))
-            })
-            .await?;
-            println!("{report}");
-            return Ok(0);
-        }
+        Action::Version => return print_version().await,
         Action::UpdateRules => {
             // Blocking downloads: off the async runtime.
             return Ok(tokio::task::spawn_blocking(update_rules).await?);
@@ -305,7 +301,7 @@ async fn run(command: Command, verbose: bool) -> Result<i32> {
             return Ok(0);
         }
         Action::Check { origin } => return check_script(origin).await,
-        Action::Scan { files, list } => return scan_files(files, list, verbose).await,
+        Action::Scan(args) => return scan_files(args, verbose).await,
     };
     let shim_dir = hood::install::shim_dir().ok();
     let invocation = format_invocation(&program, &initial_args);
@@ -491,11 +487,28 @@ async fn check_script(origin: ScriptOrigin) -> Result<i32> {
     })
 }
 
-/// Judge `files`, and those `list` names, and return `hood scan`'s exit status.
+/// `hood version`: hood's version, and the rules a check would use right now, as
+/// a check decides them. It does not refresh them: this reports, not fetches.
+async fn print_version() -> Result<i32> {
+    hood::scanner::select_rules();
+    scan::traits_repo::prepare_runtime_env();
+    // Loads the rule engines to count them: off the async runtime.
+    let report =
+        tokio::task::spawn_blocking(|| cleave::version_report("hood", env!("CARGO_PKG_VERSION")))
+            .await?;
+    println!("{report}");
+    Ok(0)
+}
+
+/// Judge the files `args` names, and return `hood scan`'s exit status.
 ///
 /// Beamline is told only each file's SHA-256, never its name.
-async fn scan_files(mut files: Vec<PathBuf>, list: Option<PathBuf>, verbose: bool) -> Result<i32> {
-    if let Some(list) = list {
+async fn scan_files(args: ScanArgs, verbose: bool) -> Result<i32> {
+    // The clock starts here, so that loading the rules counts too.
+    let limit = args.time_limit.map_or(Duration::MAX, Duration::from_secs);
+    let out_of_time = tokio::time::sleep(limit);
+    let mut files = args.files;
+    if let Some(list) = args.files_from {
         let bytes = tokio::task::spawn_blocking(move || {
             if list.as_os_str() == "-" {
                 let mut bytes = Vec::new();
@@ -522,29 +535,48 @@ async fn scan_files(mut files: Vec<PathBuf>, list: Option<PathBuf>, verbose: boo
     })
     .await
     .context("build scanner task")?;
-    let (mut blocked, mut unchecked) = (0_usize, 0_usize);
-    let mut verdicts = futures_util::stream::iter(files)
+    let verdicts = futures_util::stream::iter(files)
         .map(|file| {
             let scanner = &scanner;
             async move { (scanner.scan_path(&file).await, file) }
         })
         .buffer_unordered(SCAN_JOBS);
-    while let Some((verdict, file)) = verdicts.next().await {
-        match verdict {
-            Ok(Verdict::Allow) => {}
-            Ok(Verdict::Block(_)) => blocked += 1,
-            Err(error) => {
-                unchecked += 1;
-                hood::output::emit_unchecked(&file, &format!("{error:#}"));
-            }
-        }
-    }
+    let (allowed, blocked) = tally(verdicts, out_of_time).await;
+    let unchecked = total.saturating_sub(allowed + blocked);
     hood::output::emit_files_scanned(total, blocked, unchecked);
     Ok(i32::from(match (blocked, unchecked) {
         (0, 0) => 0,
         (0, _) => EX_SOFTWARE,
         _ => EX_BLOCKED,
     }))
+}
+
+/// Count the files `verdicts` allows and blocks until it ends or `out_of_time`
+/// does. A block found before then must not be lost with the files after it.
+async fn tally(
+    verdicts: impl Stream<Item = (Result<Verdict>, PathBuf)>,
+    out_of_time: impl Future<Output = ()>,
+) -> (usize, usize) {
+    tokio::pin!(verdicts, out_of_time);
+    let (mut allowed, mut blocked) = (0_usize, 0_usize);
+    loop {
+        tokio::select! {
+            biased;
+            next = verdicts.next() => match next {
+                Some((Ok(Verdict::Allow), _)) => allowed += 1,
+                Some((Ok(Verdict::Block(_)), _)) => blocked += 1,
+                Some((Err(error), file)) => {
+                    hood::output::emit_unchecked(&file, &format!("{error:#}"));
+                }
+                None => break,
+            },
+            () = &mut out_of_time => {
+                eprintln!("hood: out of time");
+                break;
+            }
+        }
+    }
+    (allowed, blocked)
 }
 
 /// The paths in a `--files-from` list: one per line, blank lines ignored.
@@ -735,10 +767,7 @@ enum Action {
     Check {
         origin: ScriptOrigin,
     },
-    Scan {
-        files: Vec<PathBuf>,
-        list: Option<PathBuf>,
-    },
+    Scan(ScanArgs),
 }
 
 impl TryFrom<Command> for Action {
@@ -783,10 +812,7 @@ impl TryFrom<Command> for Action {
                 action: RulesAction::List,
             } => Ok(Self::ListRules),
             Command::Check { origin } => Ok(Self::Check { origin }),
-            Command::Scan { files, files_from } => Ok(Self::Scan {
-                files,
-                list: files_from,
-            }),
+            Command::Scan(args) => Ok(Self::Scan(args)),
         }
     }
 }
@@ -928,19 +954,41 @@ mod tests {
     fn scan_takes_files_a_list_or_both_but_not_neither() {
         let parse = |args: &[&str]| Cli::try_parse_from([&["hood", "scan"], args].concat());
         let cli = parse(&["a.deb", "b c.deb"]).unwrap();
-        let Command::Scan { files, files_from } = cli.command else {
+        let Command::Scan(args) = cli.command else {
             panic!("scan")
         };
-        assert_eq!(files, [PathBuf::from("a.deb"), PathBuf::from("b c.deb")]);
-        assert_eq!(files_from, None);
+        assert_eq!(
+            args.files,
+            [PathBuf::from("a.deb"), PathBuf::from("b c.deb")]
+        );
+        assert_eq!(args.files_from, None);
         let cli = parse(&["--files-from", "-"]).unwrap();
         assert!(matches!(
             cli.command,
-            Command::Scan { files, files_from: Some(list) }
+            Command::Scan(ScanArgs { files, files_from: Some(list), .. })
                 if files.is_empty() && list.as_os_str() == "-"
         ));
         assert!(parse(&["a.deb", "--files-from", "list"]).is_ok());
         assert!(parse(&[]).is_err());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_block_outlives_the_time_limit() {
+        let verdicts = |seconds: &'static [u64]| {
+            futures_util::stream::iter(seconds).then(|&seconds| async move {
+                tokio::time::sleep(Duration::from_secs(seconds)).await;
+                let verdict = match seconds {
+                    2 => Ok(Verdict::Block(hood::scanner::BlockReason::Hostile)),
+                    3 => Err(anyhow::anyhow!("unreadable")),
+                    _ => Ok(Verdict::Allow),
+                };
+                (verdict, PathBuf::from("a.deb"))
+            })
+        };
+        let limit = || tokio::time::sleep(Duration::from_secs(10));
+        assert_eq!(tally(verdicts(&[1, 2, 3, 1]), limit()).await, (2, 1));
+        // The third file never finishes in time, and hides nothing before it.
+        assert_eq!(tally(verdicts(&[1, 2, 600, 1]), limit()).await, (1, 1));
     }
 
     #[test]

@@ -254,6 +254,11 @@ tools! {
     ])),
     /// Low-level RPM; reaches the network only for an `http(s)`/`ftp` URL.
     Rpm => spec("rpm", Linux, TrustProfile::SystemCurl, RemoteUrl),
+    /// Debian and Ubuntu. Takes its CA, and any proxy set there, from
+    /// apt.conf; see `ChildEnv::apt_args`.
+    Apt => spec("apt", Linux, TrustProfile::SystemCurl, Fetch::verbs(APT_FETCHES)),
+    /// apt's scripting interface: the same configuration and verbs.
+    AptGet => spec("apt-get", Linux, TrustProfile::SystemCurl, Fetch::verbs(APT_FETCHES)),
     /// FreeBSD. libfetch honors `SSL_CA_CERT_FILE` and the proxy variables.
     Pkg => spec("pkg", Bsd, TrustProfile::SystemCurl, Fetch::verbs(&[
         "install", "add", "upgrade", "fetch", "update", "bootstrap",
@@ -293,6 +298,32 @@ const DNF_FETCHES: &[&str] = &[
     "system-upgrade",
     "debuginfo-install",
     "makecache",
+];
+
+/// apt and apt-get share a verb vocabulary; these pull packages or indexes.
+/// The removals are among them because each installs what is named with a `+`,
+/// as `apt remove nano vim+` does.
+const APT_FETCHES: &[&str] = &[
+    "update",
+    "upgrade",
+    "full-upgrade",
+    "dist-upgrade",
+    "dselect-upgrade",
+    "install",
+    "reinstall",
+    "remove",
+    "purge",
+    "autoremove",
+    "auto-remove",
+    "autopurge",
+    "satisfy",
+    "build-dep",
+    "source",
+    "download",
+    "changelog",
+    "history-redo",
+    "history-undo",
+    "history-rollback",
 ];
 
 impl Tool {
@@ -362,8 +393,16 @@ mod tests {
 
     #[test]
     fn plausible_on_gates_system_managers_by_os() {
-        // Arch/RPM/Alpine managers are Linux-only.
-        for t in [Tool::Pacman, Tool::Yay, Tool::Dnf, Tool::Rpm, Tool::Apk] {
+        // Arch/RPM/Alpine/Debian managers are Linux-only.
+        for t in [
+            Tool::Pacman,
+            Tool::Yay,
+            Tool::Dnf,
+            Tool::Rpm,
+            Tool::Apk,
+            Tool::Apt,
+            Tool::AptGet,
+        ] {
             assert!(
                 t.plausible_on("linux"),
                 "{t:?} should be plausible on linux"

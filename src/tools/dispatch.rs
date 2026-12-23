@@ -777,6 +777,33 @@ mod tests {
     }
 
     #[test]
+    fn apt_fetches_intercepted_local_queries_passthrough() {
+        use Expect::{Local, Proxied};
+        for (line, want) in [
+            ("update", Proxied),
+            ("install -y vim", Proxied),
+            // An option's value does not hide the verb that follows it.
+            ("-o Debug::NoLocking=1 full-upgrade", Proxied),
+            ("build-dep vim", Proxied),
+            ("source vim", Proxied),
+            ("changelog vim", Proxied),
+            ("history-undo 3", Proxied),
+            // A removal installs what is named with a `+`.
+            ("remove nano vim+", Proxied),
+            ("autoremove", Proxied),
+            ("list --installed", Local),
+            ("policy vim", Local),
+            ("clean", Local),
+            ("--version", Local),
+            ("", Local),
+        ] {
+            for tool in [Tool::Apt, Tool::AptGet] {
+                assert_eq!(expect(tool, line), want, "{tool} {line}");
+            }
+        }
+    }
+
+    #[test]
     fn pkg_and_apk_install_intercepted() {
         let _v = intercept_args(dispatch(Tool::Pkg, vec![os("install"), os("curl")], false));
         let _v = intercept_args(dispatch(Tool::Pkg, vec![os("upgrade")], false));

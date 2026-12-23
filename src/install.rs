@@ -130,7 +130,33 @@ pub fn install(force: bool) -> Result<()> {
         &search_path,
     )?;
     print_install_report(&layout, &hood_bin, &report);
+    #[cfg(unix)]
+    crate::apt_hook::offer();
     Ok(())
+}
+
+/// `hood install --apt`: have apt itself check packages with hood, which
+/// covers `sudo apt` and unattended upgrades. Asks sudo for root when needed.
+///
+/// # Errors
+/// When this system has no apt, or the hook cannot be installed; apt is then
+/// left as it was.
+pub fn install_apt() -> Result<()> {
+    #[cfg(unix)]
+    return crate::apt_hook::install();
+    #[cfg(not(unix))]
+    bail!("this system does not install packages with apt")
+}
+
+/// `hood uninstall --apt`: undo [`install_apt`].
+///
+/// # Errors
+/// When the hook cannot be removed.
+pub fn uninstall_apt() -> Result<()> {
+    #[cfg(unix)]
+    return crate::apt_hook::uninstall();
+    #[cfg(not(unix))]
+    bail!("this system does not install packages with apt")
 }
 
 /// Summary of what `install_at` did. Captured separately so tests can assert
@@ -299,6 +325,8 @@ pub fn uninstall() -> Result<()> {
         }
     }
     print_untouched(&report.untouched_files);
+    #[cfg(unix)]
+    crate::apt_hook::uninstall_if_present();
     Ok(())
 }
 
@@ -1160,7 +1188,9 @@ mod tests {
 
         // On macOS, Linux/BSD system managers are not candidates at all.
         let mac = install_at(&layout, &hood, false, "macos", empty_path).unwrap();
-        for absent in ["pacman", "yay", "makepkg", "dnf", "rpm", "apk", "pkg"] {
+        for absent in [
+            "pacman", "yay", "makepkg", "dnf", "rpm", "apk", "apt", "pkg",
+        ] {
             assert!(
                 !mac.skipped.contains(&absent),
                 "{absent} must not be listed on macOS",
@@ -1169,10 +1199,10 @@ mod tests {
         assert!(mac.skipped.contains(&"brew"), "brew is a macOS candidate");
         assert!(mac.skipped.contains(&"npm"), "npm is cross-platform");
 
-        // On Linux the Arch/RPM/Alpine managers are candidates; FreeBSD's pkg
-        // is not.
+        // On Linux the Arch/RPM/Alpine/Debian managers are candidates;
+        // FreeBSD's pkg is not.
         let linux = install_at(&layout, &hood, false, "linux", empty_path).unwrap();
-        for present in ["pacman", "dnf", "rpm", "apk", "brew"] {
+        for present in ["pacman", "dnf", "rpm", "apk", "apt", "apt-get", "brew"] {
             assert!(
                 linux.skipped.contains(&present),
                 "{present} should be a Linux candidate",

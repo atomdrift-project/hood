@@ -39,7 +39,7 @@ Once installed: restart your shell to activate the shims; `hood uninstall` remov
 | Ecosystem | Commands |
 | --- | --- |
 | Download tools | `curl`, `wget` |
-| Linux packages and source builds | `pacman`, `yay`, `paru`, `makepkg`, `dnf`, `yum`, `rpm`, `apk` |
+| Linux packages and source builds | `apt`, `apt-get`, `pacman`, `yay`, `paru`, `makepkg`, `dnf`, `yum`, `rpm`, `apk` |
 | FreeBSD packages | `pkg` |
 | Homebrew | `brew` |
 | JavaScript | `npm`, `npx`, `pnpm`, `pnpx`, `yarn`, `bun`, `bunx`, `rush`, `rushx` |
@@ -47,6 +47,8 @@ Once installed: restart your shell to activate the shims; `hood uninstall` remov
 | Go, Rust, and Zig | `go`, `cargo`, `zig` |
 
 Only fetches are inspected; `npm test` and `cargo build` run untouched. npm, pnpm, Yarn, and Bun installs skip lifecycle scripts unless you opt in.
+
+Where `sudo` resets `PATH`, as it does on Debian, `sudo apt install` skips Hood. Name it instead: `sudo "$(command -v hood)" apt install <package>`.
 
 In CI, prefix the command (`hood npm ci`), or wrap any proxy-aware tool with `hood exec -- <command>`. Use `hood rules` to inspect or update rules, and `hood check` to scan a script from stdin.
 

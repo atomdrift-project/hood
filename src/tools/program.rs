@@ -253,6 +253,11 @@ pub async fn run_tool(
         {
             env.dnf_args(args)
         }
+        Some(PreparedChildEnv { env, .. })
+            if matches!(program.tool(), Some(Tool::Apt | Tool::AptGet)) =>
+        {
+            env.apt_args(args)?
+        }
         _ => args,
     };
     command.args(args);

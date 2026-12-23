@@ -31,6 +31,7 @@
 mod alpine;
 mod arch;
 mod contract;
+mod debian;
 mod download;
 mod freebsd;
 mod node;
@@ -362,6 +363,9 @@ impl TestOrigin {
                 let Ok((stream, _)) = listener.accept().await else {
                     return;
                 };
+                // As web servers do: without it a TLS response waits out the
+                // client's 40 ms delayed acknowledgement, in both runs.
+                drop(stream.set_nodelay(true));
                 let routes = Arc::clone(&served_routes);
                 let acceptor = acceptor.clone();
                 tokio::spawn(async move {
@@ -1105,6 +1109,7 @@ fn every_supported_command_is_tested_and_required_in_ci() {
     let tested: BTreeSet<&str> = [
         alpine::TOOLS,
         arch::TOOLS,
+        debian::TOOLS,
         download::TOOLS,
         freebsd::TOOLS,
         node::TOOLS,
@@ -1134,7 +1139,7 @@ fn ci_required_tools(workflow: &str) -> BTreeSet<&str> {
         for (at, _) in workflow.match_indices(key) {
             let rest = workflow[at + key.len()..].trim_start_matches([':', '=', ' ', '"', '\'']);
             let list = rest
-                .split(|c: char| !(c.is_ascii_alphanumeric() || c == ','))
+                .split(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, ',' | '-')))
                 .next()
                 .unwrap_or_default();
             tools.extend(list.split(',').filter(|name| !name.is_empty()));
@@ -1145,10 +1150,10 @@ fn ci_required_tools(workflow: &str) -> BTreeSet<&str> {
 
 #[test]
 fn ci_required_tools_reads_env_and_matrix_lists() {
-    let workflow = "env:\n  HOOD_REQUIRE_TOOL_INTEGRATION: curl,npm\n  - require-tools: \"dnf,yum\"\nrun: HOOD_REQUIRE_TOOL_INTEGRATION=pacman cargo test\n  HOOD_REQUIRE_TOOL_INTEGRATION: ${{ matrix.x }}\n";
+    let workflow = "env:\n  HOOD_REQUIRE_TOOL_INTEGRATION: curl,npm\n  - require-tools: \"dnf,apt-get\"\nrun: HOOD_REQUIRE_TOOL_INTEGRATION=pacman cargo test\n  HOOD_REQUIRE_TOOL_INTEGRATION: ${{ matrix.x }}\n";
     let tools = ci_required_tools(workflow);
     assert_eq!(
         tools.into_iter().collect::<Vec<_>>(),
-        ["curl", "dnf", "npm", "pacman", "yum"]
+        ["apt-get", "curl", "dnf", "npm", "pacman"]
     );
 }

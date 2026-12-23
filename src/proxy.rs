@@ -550,6 +550,11 @@ async fn accept_loop(listener: TcpListener, proxy: Proxy, shutdown: Cancellation
             acc = listener.accept() => match acc {
                 Ok((stream, peer)) => {
                     tracing::trace!(%peer, "accept");
+                    // A TLS answer goes out in several small writes. Nagle's
+                    // algorithm would hold each until the client acknowledged
+                    // the last, which Linux delays by 40 ms. Advisory, as in
+                    // `upstream_request`.
+                    drop(stream.set_nodelay(true));
                     tokio::spawn(serve_inbound_plain(stream, proxy.clone()));
                 }
                 Err(e) => {

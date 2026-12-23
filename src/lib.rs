@@ -2,6 +2,7 @@
 //! so every download is scanned before it reaches the tool.
 //!
 //! - [`proxy`] — HTTP/1.1 forward proxy with transparent CONNECT interception.
+//! - `apt_hook` — the check apt runs on packages that `sudo` keeps from the shims.
 //! - `ca` — ephemeral certificate authority the proxy intercepts TLS with.
 //! - [`scanner`] — the [`scanner::Scanner`] trait, and the Bloom, Beamline,
 //!   and local-analysis tiers that decide each download.
@@ -12,6 +13,8 @@
 //!   through hood.
 //! - [`output`] — the stderr panels that explain each decision.
 
+#[cfg(unix)]
+pub(crate) mod apt_hook;
 pub(crate) mod beamline;
 pub(crate) mod beamline_cache;
 pub(crate) mod ca;

@@ -60,7 +60,8 @@ pub struct ChildEnv {
     /// curl config carrying the proxy and CA alone, for pacman's
     /// `XferCommand`.
     curlrc_path: PathBuf,
-    /// The private directory holding the files above, and pacman's config.
+    /// The private directory holding the files above, and pacman's or apt's
+    /// config.
     dir: PathBuf,
     /// macOS Go module/sumdb bridge settings, when enabled for this run.
     go: Option<GoChildEnv>,
@@ -220,9 +221,10 @@ impl ChildEnv {
             // read CURL_CA_BUNDLE/SSL_CERT_FILE. We set every CA-file var
             // these backends honor — each tool consults the one matching its
             // stack and ignores the rest, which keeps the overlay
-            // backend-agnostic. libcurl itself reads none of them, so pacman
-            // and dnf are pointed at hood's CA through their own settings
-            // instead (`ChildEnv::pacman_args`, `ChildEnv::dnf_args`).
+            // backend-agnostic. libcurl itself reads none of them, nor does
+            // apt, so pacman, dnf and apt are pointed at hood's CA through
+            // their own settings instead (`ChildEnv::pacman_args`,
+            // `ChildEnv::dnf_args`, `ChildEnv::apt_args`).
             // zypper's libzypp takes a CA directory only from each repository
             // URL's `ssl_capath`, which hood does not yet set.
             TrustProfile::SystemCurl => {
@@ -349,6 +351,69 @@ impl ChildEnv {
     }
 }
 
+impl ChildEnv {
+    /// apt's (and apt-get's) arguments, with a `--config-file` that sends its
+    /// `http` and `https` methods through hood.
+    ///
+    /// apt reads a CA only from `Acquire::https::CaInfo`, and lets a proxy in
+    /// its configuration outrank the proxy variables. apt reads this file after
+    /// the system's configuration and any options before it, so it goes last,
+    /// ahead of any `--` that ends the options.
+    ///
+    /// Only `http` and `https` go through hood. `tor+http` keeps to Tor, which
+    /// hood cannot dial and must not bypass, and `file` and `cdrom` never
+    /// reach the network.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the file cannot be written, or cannot name hood's CA.
+    pub(super) fn apt_args(&self, mut args: Vec<OsString>) -> Result<Vec<OsString>> {
+        let conf = apt_conf(&self.proxy_url, &self.ca_pem_path).with_context(|| {
+            format!(
+                "apt.conf cannot spell the path {}",
+                self.ca_pem_path.display()
+            )
+        })?;
+        let path = self.dir.join("apt.conf");
+        write_shared(&path, conf.as_bytes()).context("write apt config")?;
+        let end = args
+            .iter()
+            .position(|arg| arg == "--")
+            .unwrap_or(args.len());
+        args.splice(end..end, [OsString::from("-c"), path.into_os_string()]);
+        Ok(args)
+    }
+}
+
+/// The apt.conf handed to apt: hood's transport settings in place of the
+/// user's. `None` when the CA's path cannot be quoted.
+///
+/// Both trees are cleared whole because a proxy, or `DIRECT`, hides in several
+/// places (`Proxy`, `Proxy::<host>`, `<host>::Proxy`, `Proxy-Auto-Detect`), any
+/// of which would carry downloads around hood. What else they hold describes
+/// a connection to the origin, which is hood's to make.
+///
+/// hood is silent while it holds a download, and apt drops a connection that is
+/// silent for thirty seconds, so the timeout is a day; hood itself gives up on
+/// a stalled origin far sooner. Without ranges apt refetches a partial file
+/// whole, rather than have hood judge only its tail.
+fn apt_conf(proxy_url: &str, ca_pem_path: &Path) -> Option<String> {
+    let ca = quoted_word(ca_pem_path)?;
+    Some(format!(
+        r#"// Written by hood: downloads go through its proxy.
+#clear Acquire::http;
+#clear Acquire::https;
+Acquire::http::Proxy "{proxy_url}";
+Acquire::http::Timeout "86400";
+Acquire::http::AllowRanges "false";
+Acquire::https::Proxy "{proxy_url}";
+Acquire::https::Timeout "86400";
+Acquire::https::AllowRanges "false";
+Acquire::https::CaInfo {ca};
+"#
+    ))
+}
+
 /// The config pacman reads, and the arguments without the `--config` that
 /// named it: pacman keeps the last `--config`, and hood's must be the one.
 /// `None` when a `--sysroot` makes pacman read its config inside the guest,
@@ -390,8 +455,8 @@ fn split_pacman_config(args: &[OsString]) -> Option<(PathBuf, Vec<OsString>)> {
 /// settings, an `XferCommand` among them, all still apply. `None` when a path
 /// cannot be one `XferCommand` word.
 fn pacman_conf(user_conf: &[u8], curl: &Path, curlrc: &Path) -> Option<Vec<u8>> {
-    let curl = xfer_word(curl)?;
-    let curlrc = xfer_word(curlrc)?;
+    let curl = quoted_word(curl)?;
+    let curlrc = quoted_word(curlrc)?;
     // pacman.conf(5)'s own curl example, plus hood's config.
     let mut out = format!(
         "# Written by hood: downloads go through its proxy.\n[options]\nXferCommand = {curl} -K {curlrc} -L -C - -f -o %o %u\n\n"
@@ -401,11 +466,10 @@ fn pacman_conf(user_conf: &[u8], curl: &Path, curlrc: &Path) -> Option<Vec<u8>> 
     Some(out)
 }
 
-/// `path` as one word of an `XferCommand`, which pacman splits at whitespace
-/// and unquotes. Inside double quotes `\"` is an escape, so a path holding a
-/// quote or backslash is refused, as is a line break, which would end the
-/// directive.
-fn xfer_word(path: &Path) -> Option<String> {
+/// `path` as one double-quoted word of a pacman `XferCommand` or an apt.conf.
+/// apt has no escape for a quote and pacman's is a backslash, so a path holding
+/// either is refused, as is a line break, which would end the directive.
+fn quoted_word(path: &Path) -> Option<String> {
     let path = path.to_str()?;
     (!path.contains(['"', '\\', '\n', '\r'])).then(|| format!("\"{path}\""))
 }
@@ -754,6 +818,54 @@ mod tests {
         assert_eq!(out, want);
     }
 
+    /// The clears come first, so nothing of the user's survives to send a
+    /// download around hood and nothing of hood's is cleared.
+    #[test]
+    fn apt_conf_replaces_the_users_transport_settings() {
+        let conf = apt_conf("http://127.0.0.1:1", Path::new("/tmp/hood ca/ca.pem")).unwrap();
+        for scheme in ["http", "https"] {
+            let (before, after) = conf
+                .split_once(&format!("#clear Acquire::{scheme};\n"))
+                .unwrap();
+            assert!(!before.contains("\nAcquire::"), "{conf}");
+            for setting in [
+                r#"Proxy "http://127.0.0.1:1""#,
+                r#"Timeout "86400""#,
+                r#"AllowRanges "false""#,
+            ] {
+                let line = format!("\nAcquire::{scheme}::{setting};\n");
+                assert!(after.contains(&line), "{line:?} not in {conf}");
+            }
+        }
+        assert!(
+            conf.contains("\nAcquire::https::CaInfo \"/tmp/hood ca/ca.pem\";\n"),
+            "{conf}"
+        );
+        assert!(apt_conf("http://127.0.0.1:1", Path::new("/odd\"dir/ca.pem")).is_none());
+    }
+
+    #[test]
+    fn apt_args_end_the_options_with_hoods_config() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut env = fake_env();
+        env.dir = dir.path().to_path_buf();
+        let path = dir.path().join("apt.conf");
+        let ours = [OsString::from("-c"), path.clone().into_os_string()];
+
+        let args = osv(&["install", "-o", "Acquire::http::Proxy=DIRECT", "vim"]);
+        let mut want = args.clone();
+        want.extend(ours.clone());
+        assert_eq!(env.apt_args(args).unwrap(), want);
+        let conf = std::fs::read_to_string(&path).unwrap();
+        assert!(conf.contains("CaInfo \"/tmp/hood.pem\""), "{conf}");
+
+        // After `--`, an argument is a package name.
+        let mut want = osv(&["install"]);
+        want.extend(ours);
+        want.extend(osv(&["--", "vim"]));
+        assert_eq!(env.apt_args(osv(&["install", "--", "vim"])).unwrap(), want);
+    }
+
     #[test]
     fn go_env_uses_ssl_cert_file_without_bridge() {
         let v = fake_env().vars_for(Tool::Go);
@@ -904,6 +1016,8 @@ mod tests {
             Tool::Rpm,
             Tool::Pkg,
             Tool::Apk,
+            Tool::Apt,
+            Tool::AptGet,
         ] {
             let v = fake_env().vars_for(tool);
             assert!(v.contains_key("CURL_CA_BUNDLE"), "{tool:?} CURL_CA_BUNDLE");

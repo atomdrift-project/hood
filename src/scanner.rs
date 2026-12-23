@@ -8,6 +8,7 @@
 //! is requested, and local analysis starts beside a lookup that has not
 //! answered within `HEDGE` of the download finishing.
 
+use std::io::{IsTerminal as _, Read as _};
 use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -18,6 +19,7 @@ use anyhow::{Context, Result};
 use bytes::Bytes;
 use scan::Analyzer;
 use scan::bloom_repo::{Decision, Lookup};
+use scan::cli::Refresh;
 use scan::engine::ScanResult;
 use scan::model::{Classification, FprSelection, Level};
 use tokio::sync::OnceCell;
@@ -229,7 +231,7 @@ pub struct AtomScanner {
     model_dir: Option<PathBuf>,
     remote: Option<beamline::Client>,
     policy: ScanPolicy,
-    invocation: String,
+    invocation: Option<String>,
     status: Option<Arc<ScanStats>>,
     bloom: OnceCell<Option<Lookup>>,
     /// Passes of earlier local analyses; holds `None` when none may be kept.
@@ -346,11 +348,16 @@ impl AtomScanner {
     ///
     /// `invocation` is the shell-quoted command the user ran (e.g.
     /// `"curl -fsSL https://x"`), surfaced in the bypass hint of the
-    /// stderr panel so they can copy/paste a working command.
+    /// stderr panel so they can copy/paste a working command. `None` leaves the
+    /// hint out, for a scan that stands between the user and nothing.
     ///
     /// `status`, when present, collects counters for verbose status reporting.
     #[must_use]
-    pub fn new(policy: ScanPolicy, invocation: String, status: Option<Arc<ScanStats>>) -> Self {
+    pub fn new(
+        policy: ScanPolicy,
+        invocation: Option<String>,
+        status: Option<Arc<ScanStats>>,
+    ) -> Self {
         let remote = if options().local {
             tracing::info!("--local: not asking Beamline");
             None
@@ -412,7 +419,7 @@ impl AtomScanner {
                 tokio::task::spawn_blocking(move || {
                     // Before the analyzer resolves a rules tree: this host's
                     // feed, and never the working directory's.
-                    activate_feed();
+                    activate_feed(Refresh::Skip);
                     scan::traits_repo::prepare_runtime_env();
                     let model_dir = match model_dir {
                         Some(dir) => dir,
@@ -462,7 +469,43 @@ impl AtomScanner {
         None
     }
 
+    /// Judge the file at `path`, which no tool downloaded through hood.
+    ///
+    /// Beamline is told at most its SHA-256, never its name.
+    ///
+    /// # Errors
+    /// When the file cannot be read or judged. A download hood cannot judge is
+    /// forwarded; whoever names a file is asking for an answer, and "allow"
+    /// would be a wrong one.
+    pub async fn scan_path(&self, path: &Path) -> Result<Verdict> {
+        let file = path.to_owned();
+        let (sha256, len) = tokio::task::spawn_blocking(move || hash_file(&file))
+            .await
+            .context("hash file task")??;
+        let disclosure = if len < MIN_LOOKUP_BYTES as u64 {
+            Disclosure::Nothing
+        } else {
+            Disclosure::Digest
+        };
+        let name = path.display().to_string();
+        let job = scan_file_job(path.to_owned(), name.clone());
+        match self
+            .decide(&name, disclosure, Anticipated::default(), &sha256, job)
+            .await
+        {
+            Ok(verdict) => Ok(verdict),
+            Err(LocalError::Unavailable(error)) => {
+                self.analyzer_unavailable(&name, &error);
+                Err(anyhow::anyhow!("local analysis is unavailable"))
+            }
+            Err(LocalError::Scan(error)) => Err(error),
+        }
+    }
+
     /// Decide a finished download, whose local analysis would be `job`.
+    ///
+    /// # Errors
+    /// When nothing settled it and local analysis could not judge it.
     async fn decide<F>(
         &self,
         url: &str,
@@ -470,7 +513,7 @@ impl AtomScanner {
         early: Anticipated,
         sha: &[u8; 32],
         job: F,
-    ) -> Verdict
+    ) -> std::result::Result<Verdict, LocalError>
     where
         F: FnOnce(&Analyzer) -> Result<ScanResult> + Send + 'static,
     {
@@ -482,9 +525,9 @@ impl AtomScanner {
             let purl = fletch::purl::url_to_purl(url);
             let decision = lookup.decide_any(purl.as_deref(), Some(sha));
             if let Some(verdict) = bloom_verdict(decision, self.policy, url, sha) {
-                return self
+                return Ok(self
                     .report_bloom(decision, verdict, url, sha, disclosure)
-                    .await;
+                    .await);
             }
             // A threat feed's claim decides nothing, but explains a block.
             sighting = sighting_of(decision);
@@ -500,7 +543,7 @@ impl AtomScanner {
                 tokio::task::spawn_blocking(move || verdicts.get(&digest, &name)).await
             {
                 tracing::debug!(url = %ShownUrl(url), probability, "scan clean (remembered)");
-                return self.pass(url, probability);
+                return Ok(self.pass(url, probability));
             }
         }
 
@@ -519,7 +562,7 @@ impl AtomScanner {
             tokio::time::timeout(self.hedge, &mut remote).await
         {
             if let ControlFlow::Break(verdict) = answer {
-                return verdict;
+                return Ok(verdict);
             }
             (answer, self.analyze(job).await)
         } else {
@@ -529,7 +572,7 @@ impl AtomScanner {
             tokio::select! {
                 answer = &mut remote => {
                     if let ControlFlow::Break(verdict) = answer {
-                        return verdict;
+                        return Ok(verdict);
                     }
                     (answer, local.await)
                 }
@@ -548,7 +591,7 @@ impl AtomScanner {
             }
         };
         let assessment = match answer {
-            ControlFlow::Break(verdict) => return verdict,
+            ControlFlow::Break(verdict) => return Ok(verdict),
             ControlFlow::Continue(assessment) => assessment,
         };
         // scan keeps only a finished analysis, so one it has replayed is one
@@ -570,10 +613,14 @@ impl AtomScanner {
         // What Beamline knows of these bytes without settling them — a feed's
         // citation, say — still explains a local block.
         let record = assessment.as_ref().filter(|a| a.describes(&digest));
-        match result {
-            Ok(result) => self.classify_result(url, &digest, &result, record, sighting),
-            Err(LocalError::Unavailable(error)) => self.analyzer_unavailable(url, &error),
-            Err(LocalError::Scan(error)) => self.scan_error(url, &format!("{error:#}")),
+        result.map(|result| self.classify_result(url, &digest, &result, record, sighting))
+    }
+
+    /// Forward a download nothing could judge, for the reason `error`.
+    fn forward_unjudged(&self, url: &str, error: LocalError) -> Verdict {
+        match error {
+            LocalError::Unavailable(error) => self.analyzer_unavailable(url, &error),
+            LocalError::Scan(error) => self.scan_error(url, &format!("{error:#}")),
         }
     }
 
@@ -616,7 +663,7 @@ impl AtomScanner {
                 basis: crate::output::Basis::Beamline,
                 beamline: Some(assessment),
                 sighting,
-                invocation: &self.invocation,
+                invocation: self.invocation.as_deref(),
             });
         } else if self.status.is_some() {
             crate::output::emit_pass(url, None);
@@ -721,7 +768,7 @@ impl AtomScanner {
                 basis: crate::output::Basis::KnownBad,
                 beamline: record.as_ref(),
                 sighting: None,
-                invocation: &self.invocation,
+                invocation: self.invocation.as_deref(),
             });
         }
         if let Some(status) = &self.status {
@@ -827,7 +874,7 @@ impl AtomScanner {
             },
             beamline: record,
             sighting,
-            invocation: &self.invocation,
+            invocation: self.invocation.as_deref(),
         });
         verdict
     }
@@ -928,7 +975,6 @@ const fn gate_outcome(decision: Decision, policy: ScanPolicy) -> GateOutcome {
 /// Load the bloom filters, dropping an empty (unsynced) set so the gate is a
 /// no-op rather than a wasted hash per payload.
 fn load_bloom() -> Option<Lookup> {
-    refresh_bloom();
     let lookup = Lookup::load();
     lookup.is_active().then_some(lookup)
 }
@@ -943,7 +989,7 @@ fn open_verdicts() -> Option<VerdictCache> {
     }
     let directory = dirs::cache_dir()?.join("atomdrift/hood/verdicts/v1");
     // The rules in use are this host's feed, never the working directory's.
-    activate_feed();
+    activate_feed(Refresh::Skip);
     scan::traits_repo::prepare_runtime_env();
     let models = scan::models_repo::version()?;
     // cleave's fingerprint covers every rule file and the running build.
@@ -951,22 +997,10 @@ fn open_verdicts() -> Option<VerdictCache> {
     Some(VerdictCache::new(directory, format!("{rules:x}-{models}")))
 }
 
-/// Reuse scan's verified atomic updater, at most once per day, including failures.
-fn refresh_bloom() {
-    if !due_today("bloom-checked") {
-        return;
-    }
-    if let Err(error) = scan::bloom_repo::install_dir()
-        .and_then(|dir| scan::bloom_update::update(&dir, false, true))
-    {
-        tracing::warn!(error = %format!("{error:#}"), "Bloom refresh failed; using installed bundle if available");
-    }
-}
-
 /// Do the network work local analysis may need before the command starts.
 ///
-/// That is a first-run install of the models and rules, and the daily Bloom and
-/// paid-feed refreshes. Left to the first scan, the download happens inside a
+/// That is a first-run install of the rules, and their daily refresh; see
+/// [`activate_feed`]. Left to the first scan, the download happens inside a
 /// request, and package managers abandon a transfer that sends nothing for a
 /// few seconds (pacman after 10). Failures are logged and left to the lazy
 /// analyzer load, which warns once and lets downloads continue without local
@@ -974,9 +1008,14 @@ fn refresh_bloom() {
 ///
 /// Blocking: network and disk I/O.
 pub fn prepare() {
+    let refresh = if std::env::var_os("HOOD_NO_UPDATE").is_some_and(|value| value == "1") {
+        Refresh::Skip
+    } else {
+        Refresh::IfStale
+    };
     // Before anything resolves a rules tree: this host's feed.
-    activate_feed();
-    refresh_bloom();
+    activate_feed(refresh);
+    // What the refresh did not install: it was skipped, or already tried today.
     // `SCAN_MODELS_DIR` names models scan uses as they are, never fetching.
     if let Err(error) = scan::models_repo::ensure_model_dir() {
         tracing::warn!(error = %format!("{error:#}"), "model install failed before the command started");
@@ -1023,31 +1062,35 @@ fn options() -> Options {
     OPTIONS.get().copied().unwrap_or_default()
 }
 
-/// Check downloads with this run's rule feed — `--feed`, else the best the
-/// login (`hood login`, shared with cleave and atomscan) opens — refreshing
-/// a paid feed at most once a day.
+/// Check downloads with this run's rule feed: `--feed`, else the best the
+/// login (`hood login`, shared with cleave and atomscan) opens.
+///
+/// The first call decides for the whole run. `refresh` says whether it also
+/// brings every rule source up to date, as an atomscan scan does: at most once
+/// a day, behind one status line on a terminal and silently elsewhere.
 ///
 /// A named paid feed with no login asks for one on a terminal. A refused
 /// token is a warning, never a failed install: a billing problem must not
 /// block a developer's `npm install`, and the check itself still runs — on
 /// the feed's rules already installed, or on the open-source ones when there
 /// are none yet.
-fn activate_feed() {
+fn activate_feed(refresh: Refresh) {
     static ACTIVATE: std::sync::Once = std::sync::Once::new();
     ACTIVATE.call_once(|| {
-        // The refresh is what first installs a paid feed's tree after `hood
-        // login`, so it runs before the installed tree is checked. A refused
-        // token falls the run back inside the refresh, with its own warning;
-        // what is left to say is a network failure.
-        let feed = resolve_feed();
+        resolve_feed();
         if let Err(error) = cleave::rule_update::sign_in() {
             tracing::warn!(error = %error, "not logged in; checking with installed or open-source rules");
         }
-        if feed.needs_token()
-            && due_today(&format!("traits-{}-checked", feed.slug()))
-            && let Err(error) = scan::traits_repo::update(false, true)
-        {
-            tracing::warn!(error = %format!("{error:#}"), "{feed} refresh failed; using installed rules");
+        // This is what first installs a paid feed's tree after `hood login`,
+        // so it runs before the installed tree is checked. It fails only when
+        // a feed named with `--feed` is refused; one chosen by `auto` falls
+        // back by itself, and a network failure leaves the installed rules.
+        if let Err(error) = scan::auto_update::refresh_if_stale(
+            refresh,
+            scan::Mode::default(),
+            std::io::stderr().is_terminal(),
+        ) {
+            tracing::warn!(error = %format!("{error:#}"), "feed refused; checking with installed or open-source rules");
         }
         installed_or_open_source();
     });
@@ -1061,12 +1104,11 @@ pub fn select_rules() {
 }
 
 /// This run's feed, from `--feed` and the sign-in.
-pub fn resolve_feed() -> cleave::feed::Feed {
+pub fn resolve_feed() {
     if let Err(error) = cleave::feed::resolve(options().feed) {
         tracing::warn!(error = %format!("{error:#}"), "isotope13 token unusable; checking with open-source rules");
         cleave::feed::select(cleave::feed::Feed::Oss, false);
     }
-    cleave::feed::current()
 }
 
 /// Keep a paid feed only if its rules are on disk, in either layout (an older
@@ -1079,34 +1121,6 @@ fn installed_or_open_source() {
         tracing::warn!(dir = %installed.display(), "no {feed} rules installed; checking with open-source rules");
         cleave::feed::select(cleave::feed::Feed::Oss, false);
     }
-}
-
-/// Whether a once-a-day job named `name` is due, stamping it when it is.
-/// Failures stamp too, so an offline host does not retry on every command;
-/// `HOOD_NO_UPDATE=1` turns every refresh off.
-fn due_today(name: &str) -> bool {
-    if std::env::var_os("HOOD_NO_UPDATE").is_some_and(|value| value == "1") {
-        return false;
-    }
-    let Some(cache) = dirs::cache_dir() else {
-        return false;
-    };
-    let stamp = cache.join("atomdrift/hood").join(name);
-    if std::fs::metadata(&stamp)
-        .and_then(|meta| meta.modified())
-        .ok()
-        .and_then(|modified| modified.elapsed().ok())
-        .is_some_and(|age| age < Duration::from_hours(24))
-    {
-        return false;
-    }
-    if let Some(parent) = stamp.parent()
-        && let Err(error) =
-            std::fs::create_dir_all(parent).and_then(|()| std::fs::write(&stamp, []))
-    {
-        tracing::debug!(%error, stamp = %stamp.display(), "could not stamp daily refresh");
-    }
-    true
 }
 
 /// Lower-hex encode bytes without pulling in a hex crate.
@@ -1158,21 +1172,63 @@ fn verdict_from(
 /// their content, so a misleading name cannot carry a payload past analysis.
 const UNTYPED_NAME: &str = "payload";
 
-/// A hard link to the spill file at `path` with no extension, for
-/// [`UNTYPED_NAME`]'s second look; removed when dropped.
+/// A private directory holding a link to the file at `path` named
+/// [`UNTYPED_NAME`], for its second look; removed when dropped. Never beside
+/// the file: `hood scan` reads from directories it has no business writing to.
 ///
 /// # Errors
 ///
-/// When the link cannot be made beside the spill file.
-fn untyped_alias(path: &Path) -> Result<tempfile::TempPath> {
-    let name = path
-        .file_name()
-        .and_then(|name| name.to_str())
-        .and_then(|name| name.split('.').next())
-        .context("spill file has no name")?;
-    let alias = path.with_file_name(format!("{name}-untyped"));
-    std::fs::hard_link(path, &alias).context("link spill file for an untyped scan")?;
-    tempfile::TempPath::try_from_path(alias).context("own the untyped link")
+/// When the directory or the link cannot be made.
+fn untyped_alias(path: &Path) -> Result<tempfile::TempDir> {
+    let path = std::path::absolute(path).context("resolve file for an untyped scan")?;
+    let dir = tempfile::tempdir().context("create directory for an untyped scan")?;
+    let alias = dir.path().join(UNTYPED_NAME);
+    #[cfg(unix)]
+    let linked = std::os::unix::fs::symlink(&path, &alias);
+    // An unprivileged symlink needs Developer Mode.
+    #[cfg(not(unix))]
+    let linked = std::fs::hard_link(&path, &alias);
+    linked.context("link file for an untyped scan")?;
+    Ok(dir)
+}
+
+/// The local analysis of the file at `path`, reported as `name`: under the
+/// type its name gives, then, if that fails, by content alone.
+fn scan_file_job(
+    path: PathBuf,
+    name: String,
+) -> impl FnOnce(&Analyzer) -> Result<ScanResult> + Send + 'static {
+    move |analyzer| {
+        analyzer.scan_file(&path, &name).or_else(|typed| {
+            let untyped = untyped_alias(&path).with_context(|| format!("{typed:#}"))?;
+            analyzer
+                .scan_file(&untyped.path().join(UNTYPED_NAME), &name)
+                .with_context(|| format!("{typed:#}"))
+        })
+    }
+}
+
+/// The SHA-256 and length of the regular file at `path`. Blocking.
+fn hash_file(path: &Path) -> Result<([u8; 32], u64)> {
+    use sha2::{Digest, Sha256};
+    // Before opening it: opening a FIFO waits for a writer.
+    if !std::fs::metadata(path)?.is_file() {
+        anyhow::bail!("not a regular file");
+    }
+    let mut file = std::fs::File::open(path)?;
+    let mut hasher = Sha256::new();
+    let mut buf = vec![0; 128 << 10];
+    let mut len = 0_u64;
+    loop {
+        let n = match file.read(&mut buf) {
+            Ok(0) => return Ok((hasher.finalize().into(), len)),
+            Ok(n) => n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e.into()),
+        };
+        hasher.update(buf.get(..n).unwrap_or_default());
+        len += n as u64;
+    }
 }
 
 #[async_trait::async_trait]
@@ -1207,6 +1263,7 @@ impl Scanner for AtomScanner {
             })
         })
         .await
+        .unwrap_or_else(|error| self.forward_unjudged(&url, error))
     }
 
     async fn scan_disk(&self, req: DiskScanRequest) -> Verdict {
@@ -1217,16 +1274,10 @@ impl Scanner for AtomScanner {
             path,
             sha256,
         } = req;
-        let name = url.clone();
-        self.decide(&url, disclosure, early, &sha256, move |analyzer| {
-            analyzer.scan_file(&path, &name).or_else(|typed| {
-                let untyped = untyped_alias(&path).with_context(|| format!("{typed:#}"))?;
-                analyzer
-                    .scan_file(&untyped, &name)
-                    .with_context(|| format!("{typed:#}"))
-            })
-        })
-        .await
+        let job = scan_file_job(path, url.clone());
+        self.decide(&url, disclosure, early, &sha256, job)
+            .await
+            .unwrap_or_else(|error| self.forward_unjudged(&url, error))
     }
 
     /// A download past the inspection limit is forwarded, never failed: the
@@ -1493,7 +1544,7 @@ mod tests {
             model_dir: Some(model_dir),
             remote,
             policy,
-            invocation: String::new(),
+            invocation: Some(String::new()),
             status: Some(Arc::new(ScanStats::default())),
             bloom: OnceCell::new_with(Some(bloom)),
             verdicts: OnceCell::new_with(Some(None)),
@@ -1994,17 +2045,96 @@ mod tests {
     }
 
     #[test]
-    fn untyped_alias_drops_every_extension_and_is_removed_on_drop() {
+    fn untyped_alias_has_no_extension_and_leaves_the_files_directory_alone() {
         let tmp = tempfile::tempdir().unwrap();
         let path = tmp.path().join("hood-abc123.pkg.tar.zst");
         std::fs::write(&path, b"Not Found").unwrap();
         let alias = untyped_alias(&path).unwrap();
-        assert_eq!(alias.file_name().unwrap(), "hood-abc123-untyped");
-        assert_eq!(std::fs::read(&alias).unwrap(), b"Not Found");
-        let kept = alias.to_path_buf();
+        let link = alias.path().join(UNTYPED_NAME);
+        assert!(link.extension().is_none());
+        assert_eq!(std::fs::read(&link).unwrap(), b"Not Found");
+        assert_eq!(std::fs::read_dir(tmp.path()).unwrap().count(), 1);
         drop(alias);
-        assert!(!kept.exists());
-        assert!(path.exists(), "the spill file itself stays");
+        assert!(!link.exists());
+        assert!(path.exists(), "the file itself stays");
+    }
+
+    /// `hood scan` tells Beamline a digest and nothing else, and a file too
+    /// short to be anonymous not even that.
+    #[tokio::test]
+    async fn a_scanned_path_discloses_only_its_digest() {
+        use beamline::test_support::{assessment, server};
+        let tmp = tempfile::tempdir().unwrap(); // No models: only Beamline can answer.
+        let body = b"a package nobody downloaded through hood";
+        let path = tmp.path().join("secret-project_1.0_amd64.deb");
+        std::fs::write(&path, body).unwrap();
+        let sha = hex(&sha_of(body));
+        for (verdict, want) in [
+            ("benign", Verdict::Allow),
+            ("hostile", Verdict::Block(BlockReason::Hostile)),
+        ] {
+            let mock = server(vec![(200, vec![assessment(&sha, verdict)])]).await;
+            let scanner = test_scanner(
+                Some(beamline::Client::new(&mock.url, None).unwrap()),
+                None,
+                tmp.path().into(),
+                ScanPolicy::Strict,
+            );
+            assert_eq!(scanner.scan_path(&path).await.unwrap(), want);
+            let requests = mock.requests.lock().unwrap().clone();
+            assert_eq!(requests.len(), 1, "{requests:?}");
+            assert!(requests[0].starts_with(&format!("GET /v1/lookup?sha256={sha}")));
+            assert!(!requests[0].contains("secret-project"), "{requests:?}");
+        }
+
+        let short = tmp.path().join("pin");
+        std::fs::write(&short, b"1234").unwrap();
+        let mock = server(vec![]).await;
+        let scanner = test_scanner(
+            Some(beamline::Client::new(&mock.url, None).unwrap()),
+            None,
+            tmp.path().into(),
+            ScanPolicy::Strict,
+        );
+        assert!(scanner.scan_path(&short).await.is_err());
+        assert!(mock.requests.lock().unwrap().is_empty());
+    }
+
+    /// A download hood cannot judge is forwarded. A file someone asked about
+    /// is not called safe.
+    #[tokio::test]
+    async fn a_path_that_cannot_be_judged_is_an_error() {
+        let tmp = tempfile::tempdir().unwrap(); // No models: local analysis fails.
+        let scanner = test_scanner(None, None, tmp.path().into(), ScanPolicy::Bypass);
+        let file = tmp.path().join("package.deb");
+        std::fs::write(&file, b"nothing here can judge this").unwrap();
+        let error = scanner.scan_path(&file).await.unwrap_err();
+        assert_eq!(error.to_string(), "local analysis is unavailable");
+
+        let error = scanner.scan_path(tmp.path()).await.unwrap_err();
+        assert_eq!(error.to_string(), "not a regular file");
+        assert!(scanner.scan_path(&tmp.path().join("gone")).await.is_err());
+        // Opening this one would wait for a writer that never comes.
+        #[cfg(unix)]
+        {
+            let fifo = tmp.path().join("fifo");
+            let made = std::process::Command::new("mkfifo").arg(&fifo).status();
+            assert!(made.unwrap().success());
+            let error = scanner.scan_path(&fifo).await.unwrap_err();
+            assert_eq!(error.to_string(), "not a regular file");
+        }
+    }
+
+    #[test]
+    fn hash_file_reads_past_one_buffer() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("big");
+        let body = vec![7; (128 << 10) * 2 + 5];
+        std::fs::write(&path, &body).unwrap();
+        assert_eq!(
+            hash_file(&path).unwrap(),
+            (sha_of(&body), body.len() as u64)
+        );
     }
 
     #[tokio::test]

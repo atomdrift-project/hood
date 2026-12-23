@@ -36,7 +36,7 @@ const fn fetching_args(tool: Tool) -> &'static [&'static str] {
         Tool::Pacman => &["-Syu"],
         Tool::Yay | Tool::Paru => &["-S", "hoodfix"],
         Tool::Makepkg => &["--syncdeps"],
-        Tool::Brew | Tool::Dnf | Tool::Yum => &["install", "jq"],
+        Tool::Brew | Tool::Dnf | Tool::Yum | Tool::Apt | Tool::AptGet => &["install", "jq"],
         Tool::Zypper => &["download", "jq"],
         Tool::Rpm => &["-qp", "https://example.invalid/x.rpm"],
         Tool::Pkg => &["fetch", "jq"],

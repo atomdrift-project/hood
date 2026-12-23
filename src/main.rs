@@ -3,10 +3,12 @@
 
 use std::ffi::OsString;
 use std::io::{Read, Write};
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use anyhow::{Context, Result};
 use clap::{CommandFactory, FromArgMatches, Parser, Subcommand, ValueEnum};
+use futures_util::StreamExt as _;
 use hood::go_bridge::GoBridge;
 use hood::proxy::{Config, Proxy};
 use hood::scanner::{
@@ -82,9 +84,17 @@ enum Command {
         /// Re-run setup even if shims already exist.
         #[arg(long)]
         force: bool,
+        /// Instead, have apt check every package it installs, `sudo apt` and
+        /// unattended upgrades included. Asks for root through sudo.
+        #[arg(long, conflicts_with = "force")]
+        apt: bool,
     },
-    /// Remove hood shims and shell-rc entries.
-    Uninstall,
+    /// Remove hood shims, shell-rc entries and the apt check.
+    Uninstall {
+        /// Remove only the apt check.
+        #[arg(long)]
+        apt: bool,
+    },
     /// Sign in to Atomdrift: approve this computer at the link shown.
     /// Afterwards hood checks downloads with the best feed your plan opens,
     /// and asks Beamline as a subscriber. Shared with cleave and atomscan.
@@ -102,6 +112,18 @@ enum Command {
         /// Where the script came from, which names it in the verdict.
         #[arg(long, value_enum, default_value_t = ScriptOrigin::Command)]
         origin: ScriptOrigin,
+    },
+    /// Scan files already on this computer, such as a package before you
+    /// install it: exit 0 when all pass, 77 when any is blocked, and 70 when
+    /// none is but one could not be checked.
+    Scan {
+        /// Files to scan.
+        #[arg(required_unless_present = "files_from", value_name = "FILE")]
+        files: Vec<PathBuf>,
+        /// Also scan the files named in LIST, one path per line; `-` reads
+        /// the list from stdin.
+        #[arg(long, value_name = "LIST")]
+        files_from: Option<PathBuf>,
     },
 }
 
@@ -140,13 +162,18 @@ impl ScriptOrigin {
 /// the tool it ran, whose own exit code is passed through.
 const EX_SOFTWARE: u8 = 70;
 
-/// `sysexits.h`'s permission denied: `hood check` blocked the script. Distinct
-/// from [`EX_SOFTWARE`], so a caller can tell a verdict from a failure.
+/// `sysexits.h`'s permission denied: `hood check` blocked the script, or `hood
+/// scan` a file. Distinct from [`EX_SOFTWARE`], so a caller can tell a verdict
+/// from a failure.
 const EX_BLOCKED: u8 = 77;
 
 /// The most of a script `hood check` reads. A longer one gets hood's
 /// over-limit verdict, as an oversized download does.
 const SCRIPT_LIMIT: u64 = 16 << 20;
+
+/// How many files `hood scan` judges at once. Most are settled by a lookup;
+/// the ones that need analysis share one set of rules and the same cores.
+const SCAN_JOBS: usize = 8;
 
 fn main() {
     let code = hood_main();
@@ -241,8 +268,10 @@ fn rewrite_argv_for_shim(argv: Vec<OsString>) -> Vec<OsString> {
 async fn run(command: Command, verbose: bool) -> Result<i32> {
     let (program, initial_args) = match Action::try_from(command)? {
         Action::Run { program, argv } => (program, argv),
-        Action::Install { force } => return hood::install::install(force).map(|()| 0),
-        Action::Uninstall => return hood::install::uninstall().map(|()| 0),
+        Action::Install { apt: true, .. } => return hood::install::install_apt().map(|()| 0),
+        Action::Install { force, .. } => return hood::install::install(force).map(|()| 0),
+        Action::Uninstall { apt: true } => return hood::install::uninstall_apt().map(|()| 0),
+        Action::Uninstall { apt: false } => return hood::install::uninstall().map(|()| 0),
         Action::Login => {
             // Blocking HTTP and a terminal read: off the async runtime. The
             // feed is decided first: it picks the console the sign-in uses.
@@ -276,6 +305,7 @@ async fn run(command: Command, verbose: bool) -> Result<i32> {
             return Ok(0);
         }
         Action::Check { origin } => return check_script(origin).await,
+        Action::Scan { files, list } => return scan_files(files, list, verbose).await,
     };
     let shim_dir = hood::install::shim_dir().ok();
     let invocation = format_invocation(&program, &initial_args);
@@ -385,7 +415,7 @@ async fn setup_proxy(
         tokio::task::spawn_blocking(move || {
             // Network and disk: fetch what local analysis lacks up front.
             hood::scanner::prepare();
-            AtomScanner::new(policy, invocation, stats)
+            AtomScanner::new(policy, Some(invocation), stats)
         })
         .await
         .context("build scanner task")?
@@ -436,7 +466,7 @@ async fn check_script(origin: ScriptOrigin) -> Result<i32> {
     let name = origin.name();
     let scanner = tokio::task::spawn_blocking(|| {
         hood::scanner::prepare();
-        AtomScanner::new(resolve_policy(), String::new(), None)
+        AtomScanner::new(resolve_policy(), Some(String::new()), None)
     })
     .await
     .context("build scanner task")?;
@@ -459,6 +489,78 @@ async fn check_script(origin: ScriptOrigin) -> Result<i32> {
         Verdict::Allow => 0,
         Verdict::Block(_) => i32::from(EX_BLOCKED),
     })
+}
+
+/// Judge `files`, and those `list` names, and return `hood scan`'s exit status.
+///
+/// Beamline is told only each file's SHA-256, never its name.
+async fn scan_files(mut files: Vec<PathBuf>, list: Option<PathBuf>, verbose: bool) -> Result<i32> {
+    if let Some(list) = list {
+        let bytes = tokio::task::spawn_blocking(move || {
+            if list.as_os_str() == "-" {
+                let mut bytes = Vec::new();
+                std::io::stdin().lock().read_to_end(&mut bytes)?;
+                Ok(bytes)
+            } else {
+                std::fs::read(&list)
+            }
+        })
+        .await
+        .context("read file list task")?
+        .context("read file list")?;
+        files.extend(listed_files(&bytes)?);
+    }
+    // Nothing to scan needs no rules, and must not wait for any.
+    if files.is_empty() {
+        return Ok(0);
+    }
+    let total = files.len();
+    let scanner = tokio::task::spawn_blocking(move || {
+        hood::scanner::prepare();
+        let passes = verbose.then(|| Arc::new(ScanStats::default()));
+        AtomScanner::new(resolve_policy(), None, passes)
+    })
+    .await
+    .context("build scanner task")?;
+    let (mut blocked, mut unchecked) = (0_usize, 0_usize);
+    let mut verdicts = futures_util::stream::iter(files)
+        .map(|file| {
+            let scanner = &scanner;
+            async move { (scanner.scan_path(&file).await, file) }
+        })
+        .buffer_unordered(SCAN_JOBS);
+    while let Some((verdict, file)) = verdicts.next().await {
+        match verdict {
+            Ok(Verdict::Allow) => {}
+            Ok(Verdict::Block(_)) => blocked += 1,
+            Err(error) => {
+                unchecked += 1;
+                hood::output::emit_unchecked(&file, &format!("{error:#}"));
+            }
+        }
+    }
+    hood::output::emit_files_scanned(total, blocked, unchecked);
+    Ok(i32::from(match (blocked, unchecked) {
+        (0, 0) => 0,
+        (0, _) => EX_SOFTWARE,
+        _ => EX_BLOCKED,
+    }))
+}
+
+/// The paths in a `--files-from` list: one per line, blank lines ignored.
+fn listed_files(list: &[u8]) -> Result<Vec<PathBuf>> {
+    list.split(|&byte| byte == b'\n')
+        .filter(|line| !line.trim_ascii().is_empty())
+        .map(|line| {
+            // Unix paths are bytes, and need not be text.
+            #[cfg(unix)]
+            let path = <std::ffi::OsStr as std::os::unix::ffi::OsStrExt>::from_bytes(line);
+            #[cfg(not(unix))]
+            let path = std::str::from_utf8(line.strip_suffix(b"\r").unwrap_or(line))
+                .context("the file list is not UTF-8")?;
+            Ok(PathBuf::from(path))
+        })
+        .collect()
 }
 
 /// Build a single-line shell command that reproduces what the user typed.
@@ -621,14 +723,21 @@ enum Action {
     },
     Install {
         force: bool,
+        apt: bool,
     },
-    Uninstall,
+    Uninstall {
+        apt: bool,
+    },
     Login,
     Version,
     UpdateRules,
     ListRules,
     Check {
         origin: ScriptOrigin,
+    },
+    Scan {
+        files: Vec<PathBuf>,
+        list: Option<PathBuf>,
     },
 }
 
@@ -660,8 +769,8 @@ impl TryFrom<Command> for Action {
                     argv: argv.collect(),
                 })
             }
-            Command::Install { force } => Ok(Self::Install { force }),
-            Command::Uninstall => Ok(Self::Uninstall),
+            Command::Install { force, apt } => Ok(Self::Install { force, apt }),
+            Command::Uninstall { apt } => Ok(Self::Uninstall { apt }),
             Command::Login => Ok(Self::Login),
             Command::Version
             | Command::Rules {
@@ -674,6 +783,10 @@ impl TryFrom<Command> for Action {
                 action: RulesAction::List,
             } => Ok(Self::ListRules),
             Command::Check { origin } => Ok(Self::Check { origin }),
+            Command::Scan { files, files_from } => Ok(Self::Scan {
+                files,
+                list: files_from,
+            }),
         }
     }
 }
@@ -809,6 +922,54 @@ mod tests {
                 "{word}"
             );
         }
+    }
+
+    #[test]
+    fn scan_takes_files_a_list_or_both_but_not_neither() {
+        let parse = |args: &[&str]| Cli::try_parse_from([&["hood", "scan"], args].concat());
+        let cli = parse(&["a.deb", "b c.deb"]).unwrap();
+        let Command::Scan { files, files_from } = cli.command else {
+            panic!("scan")
+        };
+        assert_eq!(files, [PathBuf::from("a.deb"), PathBuf::from("b c.deb")]);
+        assert_eq!(files_from, None);
+        let cli = parse(&["--files-from", "-"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Command::Scan { files, files_from: Some(list) }
+                if files.is_empty() && list.as_os_str() == "-"
+        ));
+        assert!(parse(&["a.deb", "--files-from", "list"]).is_ok());
+        assert!(parse(&[]).is_err());
+    }
+
+    #[test]
+    fn listed_files_keep_spaces_and_skip_blank_lines() {
+        let files = listed_files(b"/a/one.deb\n\n/b/two words.deb\n").unwrap();
+        assert_eq!(
+            files,
+            [
+                PathBuf::from("/a/one.deb"),
+                PathBuf::from("/b/two words.deb")
+            ]
+        );
+        assert!(listed_files(b"\n").unwrap().is_empty());
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStrExt as _;
+            let files = listed_files(b"/not/\xffutf-8").unwrap();
+            assert_eq!(files[0].as_os_str().as_bytes(), b"/not/\xffutf-8");
+        }
+    }
+
+    #[test]
+    fn apt_check_flags_parse() {
+        let cli = Cli::try_parse_from(["hood", "install", "--apt"]).unwrap();
+        assert!(matches!(cli.command, Command::Install { apt: true, .. }));
+        let cli = Cli::try_parse_from(["hood", "uninstall", "--apt"]).unwrap();
+        assert!(matches!(cli.command, Command::Uninstall { apt: true }));
+        let cli = Cli::try_parse_from(["hood", "uninstall"]).unwrap();
+        assert!(matches!(cli.command, Command::Uninstall { apt: false }));
     }
 
     #[test]
@@ -948,15 +1109,15 @@ mod tests {
     #[test]
     fn install_subcommand_parses() {
         let cli = Cli::try_parse_from(["hood", "install"]).unwrap();
-        assert!(matches!(cli.command, Command::Install { force: false }));
+        assert!(matches!(cli.command, Command::Install { force: false, .. }));
         let cli = Cli::try_parse_from(["hood", "install", "--force"]).unwrap();
-        assert!(matches!(cli.command, Command::Install { force: true }));
+        assert!(matches!(cli.command, Command::Install { force: true, .. }));
     }
 
     #[test]
     fn uninstall_subcommand_parses() {
         let cli = Cli::try_parse_from(["hood", "uninstall"]).unwrap();
-        assert!(matches!(cli.command, Command::Uninstall));
+        assert!(matches!(cli.command, Command::Uninstall { .. }));
     }
 
     // ----- argv[0] busybox dispatch ---------------------------------------

@@ -279,6 +279,42 @@ fn format_scan_summary(summary: crate::scanner::ScanSummary) -> Option<String> {
     Some(line)
 }
 
+/// Say that `hood scan` could not judge the file at `path`, and why.
+pub fn emit_unchecked(path: &std::path::Path, error: &str) {
+    let path = path.to_string_lossy();
+    let mut stderr = io::stderr().lock();
+    drop(writeln!(
+        stderr,
+        "hood: could not check {}: {}",
+        sanitize(&path),
+        sanitize(error)
+    ));
+}
+
+/// The closing line of `hood scan`.
+pub fn emit_files_scanned(total: usize, blocked: usize, unchecked: usize) {
+    let mut stderr = io::stderr().lock();
+    drop(writeln!(
+        stderr,
+        "{}",
+        format_files_scanned(total, blocked, unchecked)
+    ));
+}
+
+fn format_files_scanned(total: usize, blocked: usize, unchecked: usize) -> String {
+    let checked = total.saturating_sub(unchecked);
+    let files = if checked == 1 { "file" } else { "files" };
+    let blocked = match blocked {
+        0 => "none blocked".to_owned(),
+        n => format!("{n} blocked"),
+    };
+    let mut line = format!("hood: {checked} {files} checked, {blocked}");
+    if unchecked > 0 {
+        let _ = write!(line, "; {unchecked} could not be checked");
+    }
+    line
+}
+
 /// Public report page for a payload, keyed by its lower-hex SHA-256.
 const REPORT_URL: &str = "https://sha256.is/";
 
@@ -404,8 +440,8 @@ pub(crate) struct Panel<'a> {
     pub(crate) sighting: Option<Sighting>,
     /// Shell-quoted reproducer for the bypass hint, e.g.
     /// `"curl -fsSL https://example.com/install.sh"`. When empty, the hint
-    /// names only the variable.
-    pub(crate) invocation: &'a str,
+    /// names only the variable; when `None`, there is no hint.
+    pub(crate) invocation: Option<&'a str>,
 }
 
 impl Panel<'_> {
@@ -498,7 +534,9 @@ impl Panel<'_> {
     /// bypass hint does not. `curl https://…` says what it fetched; `npm
     /// install` does not say which of its downloads was blocked.
     fn shows_url(&self) -> bool {
-        !self.invocation.contains("://")
+        !self
+            .invocation
+            .is_some_and(|command| command.contains("://"))
     }
 
     /// How sure the headline is, `60% confidence`: the level local
@@ -601,25 +639,25 @@ fn write_pretty<W: Write>(w: &mut W, p: &Panel<'_>, c: Palette) -> io::Result<He
         }
         None => writeln!(w, "  {} {}", fg(c.dim, "SHA-256:"), fg(c.text, p.sha256))?,
     }
-    match (p.disposition, p.classification) {
-        (Disposition::Forwarded, _) => {
+    match (p.disposition, p.classification, p.invocation) {
+        (Disposition::Forwarded, ..) => {
             writeln!(w)?;
             write_allowed(w, c, p.policy)?;
         }
         // The lowest level that lets this through: =2 for suspicious, and
         // only =3 for hostile.
-        (Disposition::Blocked, Classification::Suspicious) => {
+        (Disposition::Blocked, Classification::Suspicious, Some(invocation)) => {
             writeln!(w)?;
-            write_command_hint(w, c, "To download anyway:", "HOOD_BYPASS=2", p.invocation)?;
+            write_command_hint(w, c, "To download anyway:", "HOOD_BYPASS=2", invocation)?;
         }
-        (Disposition::Blocked, Classification::Hostile) => {
+        (Disposition::Blocked, Classification::Hostile, Some(invocation)) => {
             writeln!(w)?;
             write_command_hint(
                 w,
                 c,
                 "To download anyway (not recommended):",
                 "HOOD_BYPASS=3",
-                p.invocation,
+                invocation,
             )?;
         }
         _ => {}
@@ -734,16 +772,23 @@ fn write_plain<W: Write>(w: &mut W, p: &Panel<'_>) -> io::Result<()> {
 }
 
 fn artifact_label(raw_url: &str) -> String {
-    let Ok(url) = url::Url::parse(raw_url) else {
-        return "download".to_owned();
-    };
-    let encoded = url
-        .path_segments()
-        .and_then(|mut segments| segments.rfind(|part| !part.is_empty()));
-    let label = encoded
-        .map(|part| percent_encoding::percent_decode_str(part).decode_utf8_lossy())
-        .or_else(|| url.host_str().map(std::borrow::Cow::Borrowed))
-        .unwrap_or(std::borrow::Cow::Borrowed("download"));
+    use std::borrow::Cow;
+    let url = url::Url::parse(raw_url).ok();
+    let label = url
+        .as_ref()
+        .and_then(|url| {
+            url.path_segments()
+                .and_then(|mut segments| segments.rfind(|part| !part.is_empty()))
+                .map(|part| percent_encoding::percent_decode_str(part).decode_utf8_lossy())
+                .or_else(|| url.host_str().map(Cow::Borrowed))
+        })
+        // Not a URL with either: a file `hood scan` was given.
+        .or_else(|| {
+            std::path::Path::new(raw_url)
+                .file_name()
+                .map(std::ffi::OsStr::to_string_lossy)
+        })
+        .unwrap_or(Cow::Borrowed("download"));
     let clean = sanitize(&label);
     let mut chars = clean.chars();
     let short: String = chars.by_ref().take(80).collect();
@@ -1081,7 +1126,7 @@ mod tests {
             },
             beamline: None,
             sighting: None,
-            invocation: "",
+            invocation: Some(""),
         }
     }
 
@@ -1126,7 +1171,7 @@ mod tests {
         ];
         let p = Panel {
             url: "https://release-assets.githubusercontent.com/asset/1474925739/99707390?sp=r&sig=secret",
-            invocation: "curl -LO https://github.com/x/y/releases/download/z/a.exe",
+            invocation: Some("curl -LO https://github.com/x/y/releases/download/z/a.exe"),
             ..local(
                 &traits,
                 Classification::Hostile,
@@ -1187,7 +1232,7 @@ mod tests {
             basis: Basis::KnownBad,
             beamline: Some(&record),
             sighting: None,
-            invocation: "curl http://125.41.227.76:47512/i",
+            invocation: Some("curl http://125.41.227.76:47512/i"),
         };
         let s = pretty(&p);
         assert!(
@@ -1235,7 +1280,7 @@ mod tests {
     fn known_bad_without_beamline_still_links_report() {
         let p = Panel {
             basis: Basis::KnownBad,
-            invocation: "npm install evil",
+            invocation: Some("npm install evil"),
             ..local(
                 &[],
                 Classification::Hostile,
@@ -1491,6 +1536,36 @@ mod tests {
     }
 
     #[test]
+    fn artifact_label_names_a_scanned_file() {
+        assert_eq!(
+            artifact_label("/var/cache/apt/archives/sl_5.02-1_amd64.deb"),
+            "sl_5.02-1_amd64.deb"
+        );
+        assert_eq!(artifact_label("dir/pkg.tgz"), "pkg.tgz");
+        assert_eq!(artifact_label("/"), "download");
+    }
+
+    #[test]
+    fn files_scanned_line_never_counts_an_unchecked_file_as_checked() {
+        assert_eq!(
+            format_files_scanned(1, 0, 0),
+            "hood: 1 file checked, none blocked"
+        );
+        assert_eq!(
+            format_files_scanned(3, 1, 0),
+            "hood: 3 files checked, 1 blocked"
+        );
+        assert_eq!(
+            format_files_scanned(3, 1, 1),
+            "hood: 2 files checked, 1 blocked; 1 could not be checked"
+        );
+        assert_eq!(
+            format_files_scanned(1, 0, 1),
+            "hood: 0 files checked, none blocked; 1 could not be checked"
+        );
+    }
+
+    #[test]
     fn artifact_label_is_short_and_drops_secret_query() {
         assert_eq!(
             artifact_label("https://registry.example/pkg%20name.tgz?token=secret"),
@@ -1537,7 +1612,7 @@ mod tests {
             ),
         ] {
             let p = Panel {
-                invocation: "curl -fsSL https://x/install.sh",
+                invocation: Some("curl -fsSL https://x/install.sh"),
                 ..local(
                     &[],
                     classification,
@@ -1805,7 +1880,7 @@ mod tests {
         for class in [Classification::Hostile, Classification::Suspicious] {
             let p = Panel {
                 url: "https://proxy.golang.org/github.com/atomdrift-project/hopper/@v/v0.0.0-20261128011454-c270bfa7de0c.zip",
-                invocation: "go get -u ./...",
+                invocation: Some("go get -u ./..."),
                 ..local(&traits, class, Disposition::Blocked, ScanPolicy::Strict)
             };
             eprintln!("{}", pretty(&p));

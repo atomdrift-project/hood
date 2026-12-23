@@ -368,16 +368,18 @@ mod tests {
             let lib = self.paths.lib.to_str().unwrap();
             fs::write(&conf, CONF.replace("/usr/local/lib/hood", lib)).unwrap();
             let read = Command::new("apt-config")
-                .args(["shell", "HOOK", "DPkg::Pre-Install-Pkgs::"])
+                .args(["dump", "--format", "%v%n", "DPkg::Pre-Install-Pkgs"])
                 .env("APT_CONFIG", &conf)
                 .output()
                 .unwrap();
             assert!(read.status.success(), "{read:?}");
-            // As `HOOK='…'`, for a shell to read back.
+            // One command to a line, this machine's own hooks among them.
             let read = String::from_utf8(read.stdout).unwrap();
-            assert!(read.contains(lib), "apt did not read the hook: {read}");
+            let Some(hook) = read.lines().find(|command| command.contains(lib)) else {
+                panic!("apt did not read the hook: {read}");
+            };
             let mut apt = Command::new("/bin/sh")
-                .args(["-c", &format!("{read}\nexec /bin/sh -c \"$HOOK\"")])
+                .args(["-c", hook])
                 .envs(env.iter().copied())
                 .stdin(Stdio::piped())
                 .stdout(Stdio::piped())

@@ -2,6 +2,21 @@
 
 All notable changes to hood. Versions follow [semantic versioning](https://semver.org/spec/v2.0.0.html).
 
+## 1.2.0 (2026-12-26)
+
+### Features
+
+- `apt` and apt-get are now protected, so Debian and Ubuntu downloads are inspected like everyone else's.
+- `hood install --apt` hooks apt itself, covering sudo and unattended upgrades, which never see the shims.
+- `hood scan` judges files already on disk, exiting 77 on a block and 70 when one went unchecked.
+- The embedded scanner moves to atomscan 3.4, which takes patches apart and analyzes each changed file in its own language.
+
+### Fixes
+
+- A malicious script could pass as benign merely by sitting inside an archive; the graver reading now stands.
+- A few dozen stray asterisks in C source could stall the scanner for billions of steps; matching is linear now.
+- Every rule source now refreshes once a day; before, only Bloom filters and paid feeds did.
+
 ## 1.1.0 (2026-12-22)
 
 ### Security

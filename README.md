@@ -48,9 +48,15 @@ Once installed: restart your shell to activate the shims; `hood uninstall` remov
 
 Only fetches are inspected; `npm test` and `cargo build` run untouched. npm, pnpm, Yarn, and Bun installs skip lifecycle scripts unless you opt in.
 
-Where `sudo` resets `PATH`, as it does on Debian, `sudo apt install` skips these wrappers. `hood install --apt` has apt itself check packages with Hood, unattended upgrades included. To skip it once: `sudo HOOD_BYPASS=3 apt install <package>`.
-
 In CI, prefix the command (`hood npm ci`), or wrap any proxy-aware tool with `hood exec -- <command>`. Use `hood rules` to inspect or update rules, and `hood check` to scan a script from stdin.
+
+### System package managers on Linux
+
+When sudo uses `secure_path`, it can resolve the system package manager directly and skip Hood's user-installed wrappers.
+
+- **Debian and Ubuntu.** `hood install --apt` configures apt to check packages before installing them, including `sudo apt install` and unattended upgrades. To skip a check once, run `sudo HOOD_BYPASS=3 apt install <package>`.
+- **Arch Linux.** If an administrator has installed Hood in a root-managed directory such as `/usr/local/bin`, use `sudo /usr/local/bin/hood pacman -Syu` to scan pacman's downloads. Hood supplies a temporary pacman config that lets pacman 7's download user reach the proxy. A custom `XferCommand` takes precedence, and `--sysroot` uses the guest's config.
+- **Nix and NixOS.** `hood exec -- nix …` can proxy HTTP(S) requests made by the Nix client. With a multi-user Nix install, the daemon uses its own proxy and CA settings. This leaves daemon downloads during commands such as `nix profile install` and `nixos-rebuild` outside the wrapper's coverage.
 
 ## How Hood decides
 

@@ -283,8 +283,8 @@ dependencies = [
 
 [[package]]
 name = "atomdrift-scan"
-version = "3.4.1"
-source = "git+https://github.com/atomdrift-project/scan.git#8866322c961dc396735ba4e258783f09ce51d424"
+version = "3.4.2"
+source = "git+https://github.com/atomdrift-project/scan.git#67666764b90c8f2f0a7500e50fec7785258efc3d"
 dependencies = [
  "anyhow",
  "axum",
@@ -2248,7 +2248,7 @@ dependencies = [
 
 [[package]]
 name = "hood"
-version = "1.1.0"
+version = "1.2.0"
 dependencies = [
  "anyhow",
  "async-trait",

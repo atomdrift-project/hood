@@ -10,6 +10,7 @@
 //! fails. apt's configuration names a shell command that succeeds when the hook
 //! is missing, crashes or times out; only hood's "blocked" status stops apt.
 
+use std::ffi::OsStr;
 use std::fs;
 use std::io::{IsTerminal as _, Write as _};
 use std::os::unix::fs::{DirBuilderExt as _, MetadataExt as _, PermissionsExt as _};
@@ -70,10 +71,10 @@ fn is_root() -> bool {
     fs::metadata("/proc/self").is_ok_and(|process| process.uid() == 0)
 }
 
-/// `hood install --apt`: turn the hook on, through sudo unless already root.
+/// `hood install --apt`: turn the hook on, elevating unless already root.
 ///
 /// # Errors
-/// When there is no apt here, when sudo fails, or when a part cannot be
+/// When there is no apt here, when elevation fails, or when a part cannot be
 /// installed. apt's configuration is written last, so a failure before it
 /// leaves apt as it was.
 pub(crate) fn install() -> Result<()> {
@@ -82,7 +83,7 @@ pub(crate) fn install() -> Result<()> {
     }
     let hood_bin = std::env::current_exe().context("resolve current_exe")?;
     if !is_root() {
-        return sudo(&hood_bin, "install");
+        return elevate(&hood_bin, "install");
     }
     let paths = Paths::under(Path::new("/"));
     install_files(&paths, &hood_bin)?;
@@ -105,7 +106,7 @@ pub(crate) fn install() -> Result<()> {
     fs::write(paths.state.join("rules-tried"), []).context("stamp rules update")?;
     write_atomic(&paths.conf, CONF.as_bytes(), 0o644)?;
     // apt fails outright on configuration it cannot read.
-    let apt_reads_it = Command::new("apt-config")
+    let apt_reads_it = Command::new("/usr/bin/apt-config")
         .arg("dump")
         .output()
         .is_ok_and(|output| {
@@ -118,17 +119,17 @@ pub(crate) fn install() -> Result<()> {
     }
     eprintln!(
         "hood now checks every package before apt installs it.\n  \
-         Skip it once:  sudo HOOD_BYPASS=3 apt install <package>\n  \
-         Remove it:     hood uninstall --apt (or sudo rm {})",
+         Skip it once as root: HOOD_BYPASS=3 apt install <package>\n  \
+         Remove it: hood uninstall --apt (or remove {} as root)",
         paths.conf.display()
     );
     Ok(())
 }
 
-/// `hood uninstall --apt`: turn the hook off, through sudo unless already root.
+/// `hood uninstall --apt`: turn the hook off, elevating unless already root.
 ///
 /// # Errors
-/// When sudo fails or a part cannot be removed. apt's configuration goes
+/// When elevation fails or a part cannot be removed. apt's configuration goes
 /// first, so apt is free of hood even if the rest fails.
 pub(crate) fn uninstall() -> Result<()> {
     let paths = Paths::under(Path::new("/"));
@@ -140,7 +141,7 @@ pub(crate) fn uninstall() -> Result<()> {
         return Ok(());
     }
     if !is_root() {
-        return sudo(
+        return elevate(
             &std::env::current_exe().context("resolve current_exe")?,
             "uninstall",
         );
@@ -157,21 +158,21 @@ pub(crate) fn offer() {
         return;
     }
     let paths = Paths::under(Path::new("/"));
-    let wanted = if paths.conf.exists() {
+    let active = paths.conf.exists();
+    let wanted = if active {
+        eprintln!("  Remove APT check: hood uninstall --apt");
         let current =
             std::env::current_exe().and_then(|hood_bin| same_bytes(&hood_bin, &paths.hood()));
         if current.unwrap_or(false) {
             return;
         }
-        eprintln!(
-            "\nThe hood that checks apt's packages is another version; replacing it needs root."
-        );
+        eprintln!("Updating Hood's APT check requires root.");
         true
     } else {
         std::io::stdin().is_terminal() && std::io::stderr().is_terminal() && ask()
     };
     if !wanted {
-        eprintln!("\n`sudo apt` is not checked. To check it: hood install --apt");
+        eprintln!("APT, including unattended installs: hood install --apt");
     } else if let Err(error) = install() {
         eprintln!("hood: {error:#}\nTo try again: hood install --apt");
     }
@@ -183,8 +184,7 @@ pub(crate) fn uninstall_if_present() {
         && let Err(error) = uninstall()
     {
         eprintln!(
-            "hood: {error:#}\nhood still checks packages apt installs. To stop it:\n  \
-             sudo rm -r /etc/apt/apt.conf.d/50hood /usr/local/lib/hood /var/lib/hood"
+            "hood: {error:#}\nTo disable the APT check, remove /etc/apt/apt.conf.d/50hood as root."
         );
     }
 }
@@ -193,14 +193,8 @@ pub(crate) fn uninstall_if_present() {
 /// out of its way. Anything but a yes is a no.
 fn ask() -> bool {
     eprint!(
-        "\nsudo resets PATH, so `sudo apt install` does not go through hood.\n\
-         Hood can check those packages from inside apt instead, however apt is started.\n  \
-         - A blocked package stops apt before it installs anything, upgrades included.\n  \
-         - If hood itself breaks, apt goes on without it.\n  \
-         - To skip it once:  sudo HOOD_BYPASS=3 apt install <package>\n  \
-         - To remove it:     hood uninstall --apt\n\
-         It needs root now, and up to 2 GB in /var/lib/hood for root's own rules.\n\
-         Check packages apt installs as root? [y/N] "
+        "Enable Hood's APT check for elevated and unattended installs? It needs root and up to 2 GB for rules.\n\
+         Blocked packages stop APT. If Hood fails, APT continues. Remove with hood uninstall --apt. [y/N] "
     );
     let mut answer = String::new();
     // A failed read is not a yes.
@@ -209,15 +203,24 @@ fn ask() -> bool {
 }
 
 /// Run `hood <action> --apt` as root.
-fn sudo(hood_bin: &Path, action: &str) -> Result<()> {
-    let status = Command::new("sudo")
-        .arg("--")
-        .arg(hood_bin)
-        .args([action, "--apt"])
+fn elevate(hood_bin: &Path, action: &str) -> Result<()> {
+    let args = [
+        hood_bin.as_os_str(),
+        OsStr::new(action),
+        OsStr::new("--apt"),
+    ];
+    let Some(helper) = crate::install::elevation_for(&args) else {
+        bail!("run hood {action} --apt as root after su -");
+    };
+    let status = Command::new(&helper)
+        .args(args)
         .status()
-        .with_context(|| format!("run sudo; or run `hood {action} --apt` as root"))?;
+        .with_context(|| format!("run {}", helper.display()))?;
     if !status.success() {
-        bail!("`sudo hood {action} --apt` failed ({status})");
+        bail!(
+            "{} failed ({status}); run hood {action} --apt from a root shell",
+            helper.display()
+        );
     }
     Ok(())
 }
@@ -353,10 +356,10 @@ mod tests {
             let bin = root.path().join("built-hood");
             fs::write(&bin, format!("#!/bin/sh\n{hood}\n")).unwrap();
             install_files(&paths, &bin).unwrap();
-            let hook = HOOK
+            let script = HOOK
                 .replace("/usr/local/lib/hood", paths.lib.to_str().unwrap())
                 .replace("/var/lib/hood", paths.state.to_str().unwrap());
-            write_atomic(&paths.hook(), hook.as_bytes(), 0o755).unwrap();
+            write_atomic(&paths.hook(), script.as_bytes(), 0o755).unwrap();
             Some(Self { root, paths })
         }
 

@@ -9,6 +9,7 @@
 mod dispatch;
 mod env;
 mod program;
+mod zypper;
 
 pub use dispatch::{Dispatch, dispatch};
 use env::TrustProfile;
@@ -27,7 +28,8 @@ enum Platforms {
     Everywhere,
     MacosAndLinux,
     Linux,
-    Bsd,
+    Pkg,
+    PkgAdd,
 }
 
 /// How hood tells an invocation that fetches from one that stays local.
@@ -126,7 +128,7 @@ macro_rules! tools {
 
             const fn spec(self) -> Spec {
                 use Fetch::{Always, AurHelper, Makepkg, Pacman, RemoteUrl, Verbs};
-                use Platforms::{Bsd, Everywhere, Linux, MacosAndLinux};
+                use Platforms::{Everywhere, Linux, MacosAndLinux};
                 match self {
                     $( Self::$variant => $spec, )*
                 }
@@ -246,7 +248,6 @@ tools! {
     /// RHEL; dnf's verbs.
     Yum => spec("yum", Linux, TrustProfile::SystemCurl, Fetch::verbs(DNF_FETCHES)),
     /// openSUSE. libzypp links libcurl. Long verbs and their short aliases.
-    /// Run unscanned; see [`Tool::unscanned`].
     Zypper => spec("zypper", Linux, TrustProfile::SystemCurl, Fetch::verbs(&[
         "install", "in", "remove-and-install", "update", "up", "dist-upgrade", "dup", "patch",
         "download", "source-download", "source-install", "si", "install-new-recommends", "inr",
@@ -259,10 +260,19 @@ tools! {
     Apt => spec("apt", Linux, TrustProfile::SystemCurl, Fetch::verbs(APT_FETCHES)),
     /// apt's scripting interface: the same configuration and verbs.
     AptGet => spec("apt-get", Linux, TrustProfile::SystemCurl, Fetch::verbs(APT_FETCHES)),
-    /// FreeBSD. libfetch honors `SSL_CA_CERT_FILE` and the proxy variables.
-    Pkg => spec("pkg", Bsd, TrustProfile::SystemCurl, Fetch::verbs(&[
-        "install", "add", "upgrade", "fetch", "update", "bootstrap",
-    ])),
+    /// FreeBSD pkg and illumos IPS use the same executable name.
+    Pkg => spec(
+        "pkg",
+        Platforms::Pkg,
+        TrustProfile::SystemCurl,
+        if cfg!(target_os = "illumos") {
+            Fetch::verbs(&["install", "exact-install", "update", "refresh", "fix", "revert", "set-publisher", "image-create", "apply-hot-fix"])
+        } else {
+            Fetch::verbs(&["install", "add", "upgrade", "fetch", "update", "bootstrap"])
+        },
+    ),
+    /// OpenBSD and NetBSD. Package names may resolve through a remote `PKG_PATH`.
+    PkgAdd => spec("pkg_add", Platforms::PkgAdd, TrustProfile::SystemCurl, Always),
     /// Alpine. apk-tools' libfetch honors `SSL_CA_CERT_FILE`.
     Apk => spec("apk", Linux, TrustProfile::SystemCurl, Fetch::verbs(&[
         "add", "upgrade", "update", "fetch", "fix", "cache",
@@ -339,12 +349,7 @@ impl Tool {
     /// download behind the proxy. `None` for every tool hood protects.
     #[must_use]
     pub const fn unscanned(self) -> Option<&'static str> {
-        match self {
-            // libzypp sets curl's CA directory itself, to /etc/ssl/certs or a
-            // repository URL's `ssl_capath`, and reads no CA variable.
-            Self::Zypper => Some("libzypp trusts only the system's certificates, not hood's"),
-            _ => None,
-        }
+        None
     }
 
     /// The tool named `name`, if hood wraps one.
@@ -364,7 +369,8 @@ impl Tool {
             Platforms::Everywhere => true,
             Platforms::MacosAndLinux => matches!(os, "macos" | "linux"),
             Platforms::Linux => os == "linux",
-            Platforms::Bsd => matches!(os, "freebsd" | "dragonfly" | "netbsd" | "openbsd"),
+            Platforms::Pkg => matches!(os, "freebsd" | "dragonfly" | "illumos"),
+            Platforms::PkgAdd => matches!(os, "netbsd" | "openbsd"),
         }
     }
 

@@ -2,6 +2,26 @@
 
 All notable changes to hood. Versions follow [semantic versioning](https://semver.org/spec/v2.0.0.html).
 
+## 1.3.0 (2026-12-27)
+
+### Features
+
+- `zypper` downloads on openSUSE are finally scanned, using a temporary repository export so libzypp accepts hood's proxy CA.
+- `pkg_add` on OpenBSD and NetBSD is now protected, passing hood's proxy CA cleanly through OpenBSD's restricted fetcher.
+- OmniOS IPS `pkg` joins the protected list, passing hood's CA through its transport options instead of guessing environment variables.
+- `hood install --user root` wraps system package managers for root shells, refusing anything outside a trusted root-owned PATH.
+- Install or remove a single wrapper with `--command` instead of ripping out your entire shell setup every time.
+- Root can remove another account's wrappers via `hood uninstall --user`, dropping privileges before touching their files.
+
+### Fixes
+
+- APT hook setup now respects `doas` when configured instead of blindly assuming sudo is installed everywhere.
+- APT hook verification now invokes `/usr/bin/apt-config` directly instead of trusting whatever sits first on PATH.
+
+### Optimizations
+
+- First-run setup now compiles YARA rule sets lazily as scans need them instead of burning time upfront.
+
 ## 1.2.0 (2026-12-26)
 
 ### Features

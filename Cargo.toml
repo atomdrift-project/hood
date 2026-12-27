@@ -12,8 +12,7 @@ keywords = ["malware", "supply-chain", "package-manager", "security", "proxy"]
 categories = ["command-line-utilities", "development-tools", "network-programming"]
 
 [lints.rust]
-# `deny`, not `forbid`: two libc calls are allowed where they stand, `_exit`
-# in `main` and `kill` in `tools`, each with its SAFETY argument.
+# Allow individual platform calls with a documented safety argument.
 unsafe_code = "deny"
 unsafe_op_in_unsafe_fn = "deny"
 rust_2018_idioms = { level = "deny", priority = -1 }
@@ -99,7 +98,7 @@ tracing-subscriber = { version = "0.3", default-features = false, features = ["e
 url = "2"
 
 [target.'cfg(unix)'.dependencies]
-# `_exit` in `main` and `kill` in `tools`. Already in the graph via tokio.
+# Process and filesystem calls. Already in the graph via tokio.
 libc = "0.2"
 
 # The allocator the analysis stack is tuned around; a library cannot install

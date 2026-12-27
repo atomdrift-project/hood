@@ -6,7 +6,8 @@ use std::fs;
 use anyhow::{Context, Result};
 
 use crate::{
-    Invocation, Payload, TestOrigin, ToolHarness, find_file, helper, is_root, skip, tool_binary,
+    Invocation, Payload, TOOL_MARKER, TestOrigin, ToolHarness, find_file, helper, is_root, skip,
+    tool_binary,
 };
 
 pub(crate) const TOOLS: &[&str] = &["pkg"];
@@ -21,9 +22,12 @@ www: "https://example.invalid"
 prefix: "/usr/local"
 "#;
 
-/// `pkg fetch` updates a fixture repository catalogue and downloads from it.
+/// `pkg install` fetches from a fixture repository and installs into a temp root.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn pkg_fetches_package_through_hood() -> Result<()> {
+async fn pkg_installs_package_through_hood() -> Result<()> {
+    if !cfg!(target_os = "freebsd") {
+        return Ok(());
+    }
     let Some(binary) = tool_binary("pkg")? else {
         return Ok(());
     };
@@ -36,6 +40,11 @@ async fn pkg_fetches_package_through_hood() -> Result<()> {
     let repo = work.join("repo");
     let all = repo.join("All");
     fs::create_dir_all(&all)?;
+    let stage = work.join("stage");
+    fs::create_dir_all(stage.join("usr/local"))?;
+    fs::write(stage.join("usr/local/hoodfix"), TOOL_MARKER)?;
+    let plist = work.join("plist");
+    fs::write(&plist, "hoodfix\n")?;
     let manifest = work.join("manifest.ucl");
     fs::write(&manifest, MANIFEST)?;
     helper(
@@ -44,6 +53,10 @@ async fn pkg_fetches_package_through_hood() -> Result<()> {
             OsStr::new("create"),
             OsStr::new("-M"),
             manifest.as_os_str(),
+            OsStr::new("-r"),
+            stage.as_os_str(),
+            OsStr::new("-p"),
+            plist.as_os_str(),
             OsStr::new("-o"),
             all.as_os_str(),
         ],
@@ -66,6 +79,8 @@ async fn pkg_fetches_package_through_hood() -> Result<()> {
                 let repos = dir.join("repos");
                 fs::create_dir_all(&repos)?;
                 fs::create_dir_all(dir.join("db"))?;
+                let root = dir.join("root");
+                fs::create_dir(&root)?;
                 fs::write(
                     repos.join("hoodfix.conf"),
                     format!(
@@ -73,7 +88,9 @@ async fn pkg_fetches_package_through_hood() -> Result<()> {
                     ),
                 )?;
                 Ok(Invocation::new(dir)
-                    .args(["fetch", "-y", "-r", "hoodfix", "hoodfix"])
+                    .arg("--rootdir")
+                    .arg(root)
+                    .args(["install", "-y", "-r", "hoodfix", "hoodfix"])
                     .env("REPOS_DIR", repos)
                     .env("PKG_CACHEDIR", dir.join("cache"))
                     .env("PKG_DBDIR", dir.join("db"))
@@ -83,10 +100,7 @@ async fn pkg_fetches_package_through_hood() -> Result<()> {
                 bytes: &package,
                 url: &package_url,
             },
-            |run| {
-                find_file(&run.dir.join("cache"), &|name| name.starts_with("hoodfix-1.0.0"))
-                    .is_some()
-            },
+            |run| run.dir.join("root/usr/local/hoodfix").is_file(),
         )
         .await?;
     Ok(())

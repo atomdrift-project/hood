@@ -199,18 +199,25 @@ jobs:
           - distro: debian
             image: debian:trixie-20261218@sha256:db311a288aef4e4e0a3c2c1de9a948150774c7a16ac449fc117c899faff8902c
             require-tools: apt,apt-get
+          - distro: ubuntu-lts
+            image: ubuntu:26.04@sha256:a8417def3fc37c2d8cf513fe69ef871d415a45a27847779fae461c5047710edd
+            script: debian
+            require-tools: apt,apt-get
+          - distro: amazonlinux
+            image: amazonlinux:2023@sha256:e07470f44106801bb05869f234fb902712e1aaf5dc6c55d57bfe0c098caab92c
+            require-tools: dnf,yum,rpm
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - name: Run hermetic command integrations
         env:
-          DISTRO: ${{ matrix.distro }}
+          DISTRO_SCRIPT: ${{ matrix.script || matrix.distro }}
           IMAGE: ${{ matrix.image }}
           HOOD_REQUIRE_TOOL_INTEGRATION: ${{ matrix['require-tools'] }}
         run: >-
           docker run --rm -e HOOD_REQUIRE_TOOL_INTEGRATION
-          -v "$PWD:/src:ro" -w /src "$IMAGE" sh "tests/distro/$DISTRO.sh"
+          -v "$PWD:/src:ro" -w /src "$IMAGE" sh "tests/distro/$DISTRO_SCRIPT.sh"
 
   freebsd-integration:
     name: tools on freebsd
@@ -223,12 +230,12 @@ jobs:
         with:
           persist-credentials: false
       - name: Run hermetic command integrations in FreeBSD VM
-        uses: vmactions/freebsd-vm@83b151f58c6047089f4c80eb5ba2039d158ce093 # v1.5.3
+        uses: vmactions/freebsd-vm@ce0e1b31d546d0c27ad43c9ec18f10bca2487915 # v1.6.1
         env:
           HOOD_REQUIRE_TOOL_INTEGRATION: pkg,curl
         with:
           usesh: true
-          release: "15.1"
+          release: "15.2"
           cpu: "4"
           mem: "12288"
           envs: "CARGO_TERM_COLOR CARGO_INCREMENTAL RUST_BACKTRACE YRX_REGENERATE_MODULES_RS HOOD_REQUIRE_TOOL_INTEGRATION"

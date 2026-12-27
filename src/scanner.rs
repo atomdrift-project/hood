@@ -1023,15 +1023,15 @@ pub fn prepare() {
     install_traits();
 }
 
-/// Install the rules on first run, then pin cleave to the installed tree. Left
-/// to itself, cleave prefers a `traits/` in the working directory, which would
-/// let the checkout being installed supply its own rules.
+/// Install the rules on first run and compile YARA sets as scans need them.
+/// Pin cleave to the installed tree so a `traits/` in the working directory
+/// cannot supply the rules used to judge that checkout.
 fn install_traits() {
     let explicit = std::env::var_os("CLEAVE_TRAITS_DIR").is_some_and(|dir| !dir.is_empty());
     // Rules an older hood installed count: cleave repacks them offline.
     if !explicit
         && !cleave::traits_repo::has_installed(cleave::feed::current())
-        && let Err(error) = scan::traits_repo::update(false, false)
+        && let Err(error) = cleave::traits_repo::resolve_and_ensure()
     {
         tracing::warn!(error = %format!("{error:#}"), "rules install failed before the command started");
     }

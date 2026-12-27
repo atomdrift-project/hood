@@ -23,6 +23,9 @@ pub enum Dispatch {
 /// user already chose: in `args`, or in their environment (`scripts_chosen`).
 #[must_use]
 pub fn dispatch(tool: Tool, args: Vec<OsString>, scripts_chosen: bool) -> Dispatch {
+    if tool == Tool::Zypper && super::zypper::refreshes_services(&args) {
+        return Dispatch::Unscanned(args, "refreshing services updates repository definitions");
+    }
     let fetches = match tool.spec().fetch {
         Fetch::Always => true,
         Fetch::Verbs {
@@ -335,7 +338,7 @@ mod tests {
 
     #[test]
     fn verbs_decide_proxying_and_only_installs_lose_their_scripts() {
-        use Expect::{Local, NoScripts, Proxied, Unscanned};
+        use Expect::{Local, NoScripts, Proxied};
         for (tool, line, want) in [
             // A flag's value does not hide the verb that follows it.
             (Tool::Npm, "--prefix /tmp install lodash", NoScripts),
@@ -379,7 +382,7 @@ mod tests {
             (Tool::Brew, "update", Proxied),
             (Tool::Brew, "list", Local),
             (Tool::Dnf, "builddep foo.spec", Proxied),
-            (Tool::Zypper, "ve", Unscanned),
+            (Tool::Zypper, "ve", Proxied),
             (Tool::Apk, "fix", Proxied),
         ] {
             assert_eq!(expect(tool, line), want, "{tool} {line}");
@@ -761,15 +764,16 @@ mod tests {
         let _v = passthrough_args(dispatch(Tool::Yum, vec![os("remove"), os("nano")], false));
     }
 
-    /// zypper's fetches run untouched, but are told apart so hood can say
-    /// they went unscanned; a local command says nothing.
     #[test]
-    fn zypper_fetches_run_unscanned() {
-        use Expect::{Local, Unscanned};
+    fn zypper_fetches_are_proxied_except_service_refreshes() {
+        use Expect::{Local, Proxied, Unscanned};
         for (line, want) in [
-            ("in vim", Unscanned),
-            ("dup", Unscanned),
-            ("download vim", Unscanned),
+            ("in vim", Proxied),
+            ("dup", Proxied),
+            ("download vim", Proxied),
+            ("refresh", Proxied),
+            ("--root /tmp/root refresh --services", Unscanned),
+            ("ref -fs", Unscanned),
             ("search vim", Local),
         ] {
             assert_eq!(expect(Tool::Zypper, line), want, "zypper {line}");

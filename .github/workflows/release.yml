@@ -172,7 +172,7 @@ jobs:
   signing-preflight:
     name: signing preflight
     needs: verify
-    runs-on: macos-26
+    runs-on: macos-15
     timeout-minutes: 10
     permissions: {}
     steps:
@@ -351,9 +351,9 @@ jobs:
       MACOS_NOTARY_ISSUER: ${{ secrets.MACOS_NOTARY_ISSUER }}
 
   # Keep both target lists in sync with build.yml's default (non-dispatch)
-  # jobs. OpenBSD, NetBSD and Solaris are dispatch-only until their toolchains
-  # (and wasmtime, for Solaris) support this crate; Windows ARM64 is
-  # dispatch-only until its link regression is fixed.
+  # jobs. OpenBSD and NetBSD run in CI and can be requested individually here.
+  # Solaris and Windows ARM64 remain dispatch-only while their build blockers
+  # are investigated.
   publish:
     name: publish
     needs: [verify, build-fast]

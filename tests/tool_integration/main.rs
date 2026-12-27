@@ -18,8 +18,8 @@
 //! are hermetic: isolated caches, no public registry, no daily refreshes
 //! (`HOOD_NO_UPDATE=1`). Fixtures are synthetic, so no Bloom filter lists
 //! them; the scanner's unit tests cover the Bloom gate over real filters.
-//! Local scans use the installed scan models, downloaded once outside any
-//! timed run if missing.
+//! Local scans use installed models and rules, prepared once outside any
+//! timed run. Runs answered by Beamline use empty asset directories.
 //!
 //! Missing tools are skipped during a normal `cargo test`; strict mode
 //! (`HOOD_REQUIRE_TOOL_INTEGRATION`, set by `make test-tools` and CI) treats a
@@ -30,10 +30,12 @@
 
 mod alpine;
 mod arch;
+mod bsd;
 mod contract;
 mod debian;
 mod download;
 mod freebsd;
+mod ips;
 mod node;
 mod python;
 mod rpm;
@@ -74,8 +76,13 @@ const MAX_SLOWDOWN: u32 = 2;
 /// Hood's fixed cost is about 9 ms, most of it loading its own binary; for a
 /// command that finishes in a few milliseconds a ratio would measure process
 /// startup rather than interception.
-#[cfg(not(windows))]
+#[cfg(not(any(target_os = "linux", windows)))]
 const TIMING_FLOOR: Duration = Duration::from_millis(20);
+
+/// On Linux, the fixed process and proxy cost can exceed 20 ms on CI, even
+/// after warming the binary (e.g. with pacman's external download helper).
+#[cfg(target_os = "linux")]
+const TIMING_FLOOR: Duration = Duration::from_millis(25);
 
 /// Windows launches processes far more slowly: `hood --version` alone takes
 /// 30-36 ms and `go version` 45-90 ms, so hood's fixed cost is about 40 ms.
@@ -86,10 +93,9 @@ const TIMING_FLOOR: Duration = Duration::from_millis(100);
 const LOCAL_SLOWDOWN: u32 = 10;
 
 /// Fixed time allowed for the analyzer's start-up in each hood process that
-/// scans locally. Loading the ONNX models takes about 80 ms; warming cleave's
-/// rule engine and the first scan take 2-4 s on an M-series Mac with a
-/// development traits checkout.
-const LOCAL_SCAN_ALLOWANCE: Duration = Duration::from_secs(8);
+/// scans locally. Loading the full rules and scanning the first artifact can
+/// take around 12 s on hosted Linux runners.
+const LOCAL_SCAN_ALLOWANCE: Duration = Duration::from_secs(12);
 
 /// Timed attempts before an overhead failure is reported. Each attempt
 /// repeats both runs and the fastest of each is compared, so a single run
@@ -274,15 +280,27 @@ async fn warm_hood_binary() -> Result<()> {
     .copied()
 }
 
-/// The scan models for local analysis, installed once (downloading on first
-/// use) outside any timed run.
-async fn scan_models() -> Result<PathBuf> {
-    static MODELS: tokio::sync::OnceCell<PathBuf> = tokio::sync::OnceCell::const_new();
-    MODELS
+/// The models and rules a hood process will use for local analysis.
+#[derive(Clone, Debug)]
+struct ScanAssets {
+    models: PathBuf,
+    traits: PathBuf,
+}
+
+/// Install local analysis assets once, outside any timed run.
+async fn scan_assets() -> Result<ScanAssets> {
+    static ASSETS: tokio::sync::OnceCell<ScanAssets> = tokio::sync::OnceCell::const_new();
+    ASSETS
         .get_or_try_init(|| async {
-            tokio::task::spawn_blocking(scan::models_repo::ensure_model_dir)
-                .await
-                .context("join scan model install")?
+            let _shared = TIMING.read().await;
+            tokio::task::spawn_blocking(|| {
+                Ok(ScanAssets {
+                    models: scan::models_repo::ensure_model_dir()?,
+                    traits: cleave::traits_repo::resolve_and_ensure()?,
+                })
+            })
+            .await
+            .context("join scan asset installation")?
         })
         .await
         .cloned()
@@ -528,8 +546,9 @@ struct ToolHarness {
     root: TempDir,
     path: OsString,
     beamline: FakeBeamline,
-    /// An empty model directory: any local scan attempted with it fails.
-    no_models: PathBuf,
+    /// Empty asset directories keep Beamline-only runs independent of any
+    /// installed models and rules and prevent a first-run download.
+    no_assets: ScanAssets,
 }
 
 impl ToolHarness {
@@ -550,13 +569,16 @@ impl ToolHarness {
                 .chain(std::env::split_paths(&inherited).filter(|dir| !is_hood_shim_dir(dir))),
         )
         .context("construct integration-test PATH")?;
-        let no_models = root.path().join("no-models");
-        fs::create_dir_all(&no_models)?;
+        let empty = root.path().join("no-scan-assets");
+        fs::create_dir_all(&empty)?;
         Ok(Self {
             root,
             path,
             beamline: FakeBeamline::spawn()?,
-            no_models,
+            no_assets: ScanAssets {
+                models: empty.clone(),
+                traits: empty,
+            },
         })
     }
 
@@ -595,16 +617,16 @@ impl ToolHarness {
         self.beamline
             .set(Beamline::Assesses, Some(sha256_hex(payload.bytes)));
         let (bad, _) = self
-            .run_hood(tool, "known-bad", &prepare, &self.no_models)
+            .run_hood(tool, "known-bad", &prepare, &self.no_assets)
             .await?;
         assert_blocked(tool, &bad.output, payload.url, "hostile");
         assert!(!accepted(&bad), "{tool} accepted a blocked payload");
         drop(shared);
 
-        let models = match scan_models().await {
-            Ok(models) => models,
+        let assets = match scan_assets().await {
+            Ok(assets) => assets,
             Err(error) => {
-                skip::<()>(tool, &format!("scan models unavailable: {error:#}"))?;
+                skip::<()>(tool, &format!("local scan assets unavailable: {error:#}"))?;
                 return Ok(good);
             }
         };
@@ -624,7 +646,7 @@ impl ToolHarness {
             ),
         ] {
             self.beamline.set(mode, None);
-            let run = self.timed(tool, label, &prepare, &models, budget).await?;
+            let run = self.timed(tool, label, &prepare, &assets, budget).await?;
             assert_success(tool, &run.output);
             assert!(
                 run.output.stderr.contains(&evidence),
@@ -678,7 +700,7 @@ impl ToolHarness {
                     tool,
                     &format!("known-good-{attempt}"),
                     &prepare,
-                    &self.no_models,
+                    &self.no_assets,
                 )
                 .await?;
             let failed = !run.output.status.success();
@@ -718,7 +740,7 @@ impl ToolHarness {
         tool: &str,
         label: &str,
         prepare: F,
-        models: &Path,
+        assets: &ScanAssets,
         budget: Duration,
     ) -> Result<Run>
     where
@@ -729,7 +751,7 @@ impl ToolHarness {
         let mut first = None;
         for attempt in 0..TIMING_ATTEMPTS {
             let (run, elapsed) = self
-                .run_hood(tool, &format!("{label}-{attempt}"), &prepare, models)
+                .run_hood(tool, &format!("{label}-{attempt}"), &prepare, assets)
                 .await?;
             let failed = !run.output.status.success();
             if !failed {
@@ -769,7 +791,7 @@ impl ToolHarness {
         tool: &str,
         label: &str,
         prepare: F,
-        models: &Path,
+        assets: &ScanAssets,
     ) -> Result<(Run, Duration)>
     where
         F: Fn(&Path) -> Result<Invocation> + Sync,
@@ -777,7 +799,10 @@ impl ToolHarness {
         let dir = self.dir(&format!("{tool}-{label}"));
         fs::create_dir_all(&dir)?;
         let invocation = prepare(&dir)?;
-        let (output, elapsed) = self.hood(tool, &invocation, models).await?;
+        let (output, elapsed) = self
+            .hood(tool, &invocation, assets)
+            .await
+            .with_context(|| format!("run hood {tool} ({label})"))?;
         Ok((Run { output, dir }, elapsed))
     }
 
@@ -791,19 +816,20 @@ impl ToolHarness {
     }
 
     /// Run `tool` through hood against the fake Beamline, scanning locally
-    /// with `models` when Beamline gives no verdict.
+    /// with `assets` when Beamline gives no verdict.
     async fn hood(
         &self,
         tool: &str,
         invocation: &Invocation,
-        models: &Path,
+        assets: &ScanAssets,
     ) -> Result<(Output, Duration)> {
         let mut command = Command::new(env!("CARGO_BIN_EXE_hood"));
         command
             .arg(tool)
             .args(&invocation.args)
             .env("HOOD_VERBOSE", "1")
-            .env("SCAN_MODELS_DIR", models)
+            .env("SCAN_MODELS_DIR", &assets.models)
+            .env("CLEAVE_TRAITS_DIR", &assets.traits)
             .env("HOOD_BEAMLINE_URL", self.beamline.url())
             .env("HOOD_NO_UPDATE", "1");
         for key in [
@@ -1109,6 +1135,7 @@ fn every_supported_command_is_tested_and_required_in_ci() {
     let tested: BTreeSet<&str> = [
         alpine::TOOLS,
         arch::TOOLS,
+        bsd::TOOLS,
         debian::TOOLS,
         download::TOOLS,
         freebsd::TOOLS,
@@ -1120,7 +1147,10 @@ fn every_supported_command_is_tested_and_required_in_ci() {
     .concat()
     .into_iter()
     .collect();
-    let required = ci_required_tools(include_str!("../../.github/workflows/ci.yml"));
+    let mut required = ci_required_tools(include_str!("../../.github/workflows/ci.yml"));
+    required.extend(ci_required_tools(include_str!(
+        "../../.github/workflows/build.yml"
+    )));
     for tool in hood::tools::Tool::SHIMMABLE {
         let name = tool.name();
         assert!(tested.contains(name), "no integration test for `{name}`");
@@ -1139,7 +1169,7 @@ fn ci_required_tools(workflow: &str) -> BTreeSet<&str> {
         for (at, _) in workflow.match_indices(key) {
             let rest = workflow[at + key.len()..].trim_start_matches([':', '=', ' ', '"', '\'']);
             let list = rest
-                .split(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, ',' | '-')))
+                .split(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, ',' | '-' | '_')))
                 .next()
                 .unwrap_or_default();
             tools.extend(list.split(',').filter(|name| !name.is_empty()));
@@ -1150,10 +1180,10 @@ fn ci_required_tools(workflow: &str) -> BTreeSet<&str> {
 
 #[test]
 fn ci_required_tools_reads_env_and_matrix_lists() {
-    let workflow = "env:\n  HOOD_REQUIRE_TOOL_INTEGRATION: curl,npm\n  - require-tools: \"dnf,apt-get\"\nrun: HOOD_REQUIRE_TOOL_INTEGRATION=pacman cargo test\n  HOOD_REQUIRE_TOOL_INTEGRATION: ${{ matrix.x }}\n";
+    let workflow = "env:\n  HOOD_REQUIRE_TOOL_INTEGRATION: curl,npm\n  - require-tools: \"dnf,apt-get\"\nrun: HOOD_REQUIRE_TOOL_INTEGRATION=pacman,pkg_add cargo test\n  HOOD_REQUIRE_TOOL_INTEGRATION: ${{ matrix.x }}\n";
     let tools = ci_required_tools(workflow);
     assert_eq!(
         tools.into_iter().collect::<Vec<_>>(),
-        ["apt-get", "curl", "dnf", "npm", "pacman"]
+        ["apt-get", "curl", "dnf", "npm", "pacman", "pkg_add"]
     );
 }

@@ -81,21 +81,9 @@ enum Command {
         argv: Vec<OsString>,
     },
     /// Install PATH shims for supported tools and wire them into your shell.
-    Install {
-        /// Re-run setup even if shims already exist.
-        #[arg(long)]
-        force: bool,
-        /// Instead, have apt check every package it installs, `sudo apt` and
-        /// unattended upgrades included. Asks for root through sudo.
-        #[arg(long, conflicts_with = "force")]
-        apt: bool,
-    },
+    Install(InstallArgs),
     /// Remove hood shims, shell-rc entries and the apt check.
-    Uninstall {
-        /// Remove only the apt check.
-        #[arg(long)]
-        apt: bool,
-    },
+    Uninstall(UninstallArgs),
     /// Sign in to Atomdrift: approve this computer at the link shown.
     /// Afterwards hood checks downloads with the best feed your plan opens,
     /// and asks Beamline as a subscriber. Shared with cleave and atomscan.
@@ -118,6 +106,65 @@ enum Command {
     /// install it: exit 0 when all pass, 77 when any is blocked, and 70 when
     /// none is but one could not be checked.
     Scan(ScanArgs),
+}
+
+#[derive(Debug, clap::Args)]
+struct InstallArgs {
+    /// Re-run setup even if shims already exist.
+    #[arg(long)]
+    force: bool,
+    /// Set up system package shims for root on supported Unix systems.
+    #[arg(long, value_name = "USER", value_parser = ["root"])]
+    user: Option<String>,
+    /// Install just this wrapper.
+    #[arg(long, value_name = "NAME", value_parser = parse_wrapper)]
+    command: Option<Tool>,
+    /// Check packages installed by APT, including unattended upgrades.
+    #[arg(long, conflicts_with_all = ["force", "user", "command"])]
+    apt: bool,
+}
+
+impl InstallArgs {
+    fn run(self) -> Result<()> {
+        if self.apt {
+            hood::install::install_apt()
+        } else if self.user.is_some() {
+            hood::install::install_root(self.force, self.command)
+        } else {
+            hood::install::install_wrappers(self.force, self.command)
+        }
+    }
+}
+
+#[derive(Debug, clap::Args)]
+struct UninstallArgs {
+    /// Remove wrappers for a Unix account. Root can select another user.
+    #[arg(long, value_name = "USER")]
+    user: Option<OsString>,
+    /// Remove just this wrapper.
+    #[arg(long, value_name = "NAME", value_parser = parse_wrapper)]
+    command: Option<Tool>,
+    /// Remove only the apt check.
+    #[arg(long, conflicts_with_all = ["user", "command"])]
+    apt: bool,
+}
+
+impl UninstallArgs {
+    fn run(self) -> Result<()> {
+        if self.apt {
+            hood::install::uninstall_apt()
+        } else if let Some(user) = self.user {
+            hood::install::uninstall_for_user(&user, self.command)
+        } else if let Some(command) = self.command {
+            hood::install::uninstall_wrapper(command)
+        } else {
+            hood::install::uninstall()
+        }
+    }
+}
+
+fn parse_wrapper(name: &str) -> Result<Tool, String> {
+    Tool::from_name(name).ok_or_else(|| format!("unknown wrapper {name:?}"))
 }
 
 #[derive(Debug, clap::Args)]
@@ -276,10 +323,8 @@ fn rewrite_argv_for_shim(argv: Vec<OsString>) -> Vec<OsString> {
 async fn run(command: Command, verbose: bool) -> Result<i32> {
     let (program, initial_args) = match Action::try_from(command)? {
         Action::Run { program, argv } => (program, argv),
-        Action::Install { apt: true, .. } => return hood::install::install_apt().map(|()| 0),
-        Action::Install { force, .. } => return hood::install::install(force).map(|()| 0),
-        Action::Uninstall { apt: true } => return hood::install::uninstall_apt().map(|()| 0),
-        Action::Uninstall { apt: false } => return hood::install::uninstall().map(|()| 0),
+        Action::Install(args) => return args.run().map(|()| 0),
+        Action::Uninstall(args) => return args.run().map(|()| 0),
         Action::Login => {
             // Blocking HTTP and a terminal read: off the async runtime. The
             // feed is decided first: it picks the console the sign-in uses.
@@ -753,13 +798,8 @@ enum Action {
         program: Program,
         argv: Vec<OsString>,
     },
-    Install {
-        force: bool,
-        apt: bool,
-    },
-    Uninstall {
-        apt: bool,
-    },
+    Install(InstallArgs),
+    Uninstall(UninstallArgs),
     Login,
     Version,
     UpdateRules,
@@ -798,8 +838,8 @@ impl TryFrom<Command> for Action {
                     argv: argv.collect(),
                 })
             }
-            Command::Install { force, apt } => Ok(Self::Install { force, apt }),
-            Command::Uninstall { apt } => Ok(Self::Uninstall { apt }),
+            Command::Install(args) => Ok(Self::Install(args)),
+            Command::Uninstall(args) => Ok(Self::Uninstall(args)),
             Command::Login => Ok(Self::Login),
             Command::Version
             | Command::Rules {
@@ -1013,11 +1053,20 @@ mod tests {
     #[test]
     fn apt_check_flags_parse() {
         let cli = Cli::try_parse_from(["hood", "install", "--apt"]).unwrap();
-        assert!(matches!(cli.command, Command::Install { apt: true, .. }));
+        assert!(matches!(
+            cli.command,
+            Command::Install(InstallArgs { apt: true, .. })
+        ));
         let cli = Cli::try_parse_from(["hood", "uninstall", "--apt"]).unwrap();
-        assert!(matches!(cli.command, Command::Uninstall { apt: true }));
+        assert!(matches!(
+            cli.command,
+            Command::Uninstall(UninstallArgs { apt: true, .. })
+        ));
         let cli = Cli::try_parse_from(["hood", "uninstall"]).unwrap();
-        assert!(matches!(cli.command, Command::Uninstall { apt: false }));
+        assert!(matches!(
+            cli.command,
+            Command::Uninstall(UninstallArgs { apt: false, .. })
+        ));
     }
 
     #[test]
@@ -1157,15 +1206,54 @@ mod tests {
     #[test]
     fn install_subcommand_parses() {
         let cli = Cli::try_parse_from(["hood", "install"]).unwrap();
-        assert!(matches!(cli.command, Command::Install { force: false, .. }));
+        assert!(matches!(
+            cli.command,
+            Command::Install(InstallArgs { force: false, .. })
+        ));
         let cli = Cli::try_parse_from(["hood", "install", "--force"]).unwrap();
-        assert!(matches!(cli.command, Command::Install { force: true, .. }));
+        assert!(matches!(
+            cli.command,
+            Command::Install(InstallArgs { force: true, .. })
+        ));
     }
 
     #[test]
     fn uninstall_subcommand_parses() {
         let cli = Cli::try_parse_from(["hood", "uninstall"]).unwrap();
-        assert!(matches!(cli.command, Command::Uninstall { .. }));
+        assert!(matches!(
+            cli.command,
+            Command::Uninstall(UninstallArgs { .. })
+        ));
+    }
+
+    #[test]
+    fn scoped_wrapper_flags_parse_without_accepting_paths_or_apt_combinations() {
+        let cli = Cli::try_parse_from(["hood", "install", "--user", "root", "--command", "pacman"])
+            .unwrap();
+        assert!(
+            matches!(cli.command, Command::Install(InstallArgs { user: Some(user), command: Some(Tool::Pacman), .. }) if user == "root")
+        );
+        let cli = Cli::try_parse_from([
+            "hood",
+            "uninstall",
+            "--command",
+            "zypper",
+            "--user",
+            "alice",
+        ])
+        .unwrap();
+        assert!(
+            matches!(cli.command, Command::Uninstall(UninstallArgs { user: Some(user), command: Some(Tool::Zypper), .. }) if user == "alice")
+        );
+        for args in [
+            ["hood", "install", "--user", "alice", "--force"],
+            ["hood", "uninstall", "--user", "alice", "--apt"],
+            ["hood", "uninstall", "--command", "../npm", "--apt"],
+        ] {
+            assert!(Cli::try_parse_from(args).is_err());
+        }
+        assert!(Cli::try_parse_from(["hood", "uninstall", "--command", "../npm"]).is_err());
+        assert!(Cli::try_parse_from(["hood", "uninstall", "--command", "apt", "--apt"]).is_err());
     }
 
     // ----- argv[0] busybox dispatch ---------------------------------------

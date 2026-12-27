@@ -28,9 +28,19 @@ use anyhow::{Context, Result, bail};
 
 use crate::tools::{Tool, resolve_binary_in_path};
 
+#[cfg(unix)]
+mod accounts;
+#[cfg(unix)]
+mod root;
+#[cfg(unix)]
+pub(crate) use root::{elevation_for, trusted_shim_binary};
+
 /// Sentinel marker bookending hood's edits in a shell rc file.
 const MARK_BEGIN: &str = "# >>> hood shim (added by `hood install`) >>>";
 const MARK_END: &str = "# <<< hood shim <<<";
+const ROOT_MARK_BEGIN: &str = "# >>> hood root shims (added by `hood install --user root`) >>>";
+const ROOT_MARK_END: &str = "# <<< hood root shims <<<";
+const ROOT_LAUNCHER_LINK: &str = "../hood";
 
 /// The PowerShell guard the profiles dot-source; see POWERSHELL.md.
 const POWERSHELL_GUARD: &str = include_str!("powershell-guard.ps1");
@@ -57,6 +67,7 @@ pub(crate) struct Layout {
     pub(crate) shim_dir: PathBuf,
     /// The PowerShell guard the profiles dot-source.
     pub(crate) guard: PathBuf,
+    root: bool,
 }
 
 impl Layout {
@@ -73,6 +84,7 @@ impl Layout {
             documents,
             shim_dir,
             guard,
+            root: false,
         }
     }
 }
@@ -117,6 +129,14 @@ pub fn tool_from_argv0(argv0: &str) -> Option<Tool> {
 /// possible if a write fails mid-loop, but each operation is itself atomic
 /// (symlink-and-rename for Unix links; append-or-replace bracketed block for rc).
 pub fn install(force: bool) -> Result<()> {
+    install_wrappers(force, None)
+}
+
+/// Install all user wrappers or just the selected one.
+///
+/// # Errors
+/// Returns an error if the selected tool is missing or setup fails.
+pub fn install_wrappers(force: bool, tool: Option<Tool>) -> Result<()> {
     let layout = layout_default()?;
     let hood_bin = std::env::current_exe().context("resolve current_exe")?;
     // A canonical target keeps every shim stable regardless of how Hood ran.
@@ -128,15 +148,40 @@ pub fn install(force: bool) -> Result<()> {
         force,
         std::env::consts::OS,
         &search_path,
+        tool.as_ref().map_or(Tool::SHIMMABLE, std::slice::from_ref),
     )?;
-    print_install_report(&layout, &hood_bin, &report);
+    print_install_report(&layout, &report);
+    if let Some(name) = report.installed.first() {
+        eprintln!("  Remove one: hood uninstall --command {name}");
+        eprintln!("  Remove all: hood uninstall");
+        #[cfg(unix)]
+        eprintln!("  Another account (as root): hood uninstall --user USER [--command NAME]");
+    }
     #[cfg(unix)]
-    crate::apt_hook::offer();
+    if tool.is_none() {
+        crate::apt_hook::offer();
+        root::recommend();
+    }
     Ok(())
 }
 
+/// Install system package wrappers in root's shell on supported Unix platforms.
+///
+/// # Errors
+/// Returns an error without root privileges, a trusted Hood binary, a supported
+/// package manager, or a writable root profile.
+pub fn install_root(force: bool, tool: Option<Tool>) -> Result<()> {
+    #[cfg(unix)]
+    return root::install(force, tool);
+    #[cfg(not(unix))]
+    {
+        let _ = (force, tool);
+        bail!("root wrapper setup is unavailable on this platform");
+    }
+}
+
 /// `hood install --apt`: have apt itself check packages with hood, which
-/// covers `sudo apt` and unattended upgrades. Asks sudo for root when needed.
+/// covers elevated apt commands and unattended upgrades.
 ///
 /// # Errors
 /// When this system has no apt, or the hook cannot be installed; apt is then
@@ -197,29 +242,38 @@ pub(crate) fn install_at(
     force: bool,
     os: &str,
     search_path: &OsStr,
+    tools: &[Tool],
 ) -> Result<InstallReport> {
-    fs::create_dir_all(&layout.shim_dir)
-        .with_context(|| format!("create shim dir {}", layout.shim_dir.display()))?;
-
     let mut report = InstallReport::default();
-    for tool in Tool::SHIMMABLE {
+    for &tool in tools {
         let name = tool.name();
-        // Look past our own shim directory so a stale shim is not mistaken
-        // for the tool itself.
         if resolve_binary_in_path(name, search_path, Some(&layout.shim_dir), None).is_some() {
-            // Present on PATH — it exists here, so shim it whatever the platform.
-            install_link(&layout.shim_dir, name, hood_bin, force)
-                .with_context(|| format!("install shim for {name}"))?;
             report.installed.push(name);
         } else if tool.plausible_on(os) {
-            // Absent but appropriate for this OS — surface it so the user knows
-            // hood will cover it once the tool is installed.
             report.skipped.push(name);
         }
-        // Absent and implausible for this OS: not a candidate; leave it unlisted.
+    }
+    if let [tool] = tools
+        && report.installed.is_empty()
+    {
+        bail!("{} was not found on PATH", tool.name());
+    }
+    fs::create_dir_all(&layout.shim_dir)
+        .with_context(|| format!("create shim dir {}", layout.shim_dir.display()))?;
+    for name in &report.installed {
+        install_link(&layout.shim_dir, name, hood_bin, force)
+            .with_context(|| format!("install shim for {name}"))?;
     }
 
-    let configs = shell_configs(layout);
+    install_profiles(layout, hood_bin, &mut report)?;
+    Ok(report)
+}
+
+fn install_profiles(layout: &Layout, hood_bin: &Path, report: &mut InstallReport) -> Result<()> {
+    let mut configs = shell_configs(layout);
+    if layout.root && configs.is_empty() {
+        configs.push(layout.home.join(".profile"));
+    }
     if configs.iter().any(|rc| is_powershell(rc)) {
         write_guard(&layout.guard, hood_bin)
             .with_context(|| format!("write {}", layout.guard.display()))?;
@@ -231,7 +285,7 @@ pub(crate) fn install_at(
             Outcome::Skipped(why) => report.untouched_files.push((rc, why)),
         }
     }
-    Ok(report)
+    Ok(())
 }
 
 /// Warn about each shell config hood would not edit; the user has to.
@@ -241,18 +295,12 @@ fn print_untouched(untouched: &[(PathBuf, &str)]) {
     }
 }
 
-fn print_install_report(layout: &Layout, hood_bin: &Path, report: &InstallReport) {
-    eprintln!("hood install complete.");
-    eprintln!("  shim dir:  {}", layout.shim_dir.display());
-    eprintln!("  hood bin:  {}", hood_bin.display());
-    if !report.installed.is_empty() {
-        eprintln!("  installed: {}", report.installed.join(", "));
-    }
-    if !report.skipped.is_empty() {
-        eprintln!("  skipped (not on PATH): {}", report.skipped.join(", "));
-    }
-    if let Some(guard) = &report.guard {
-        eprintln!("  PowerShell guard: {}", guard.display());
+fn print_install_report(layout: &Layout, report: &InstallReport) {
+    if report.installed.is_empty() {
+        eprintln!("No supported tools found on PATH.");
+    } else {
+        let scope = if layout.root { "root" } else { "your account" };
+        eprintln!("Hood wrappers for {scope}: {}", report.installed.join(", "));
     }
     print_untouched(&report.untouched_files);
     if report.touched_files.is_empty() {
@@ -260,21 +308,17 @@ fn print_install_report(layout: &Layout, hood_bin: &Path, report: &InstallReport
             "\nNo shell rc file was updated. Add this line to your shell rc manually:\n  export PATH={}:\"$PATH\"",
             posix_quote(&layout.shim_dir.to_string_lossy())
         );
+    } else if cfg!(windows) {
+        eprintln!("Restart PowerShell to activate.");
+        #[cfg(windows)]
+        warn_if_profiles_blocked();
     } else {
-        eprintln!("  updated rc files:");
-        for f in &report.touched_files {
-            eprintln!("    {}", f.display());
-        }
-        if cfg!(windows) {
-            eprintln!(
-                "\nRestart PowerShell to activate. cmd.exe is not covered; put {} first in your PATH for it.",
-                layout.shim_dir.display()
-            );
-            #[cfg(windows)]
-            warn_if_profiles_blocked();
+        let shell = if layout.root {
+            "a new root shell"
         } else {
-            eprintln!("\nRestart your shell (or `source` the rc file) to activate.");
-        }
+            "a new shell"
+        };
+        eprintln!("Start {shell} to activate.");
     }
 }
 
@@ -315,19 +359,81 @@ fn warn_if_profiles_blocked() {
 /// Surfaces filesystem errors on link removal and rc-file rewrites.
 pub fn uninstall() -> Result<()> {
     let layout = layout_default()?;
-    let report = uninstall_at(&layout)?;
-    eprintln!("hood uninstall complete.");
-    eprintln!("  shims removed: {}", report.removed_shims);
-    if !report.cleaned_files.is_empty() {
-        eprintln!("  cleaned rc files:");
-        for f in &report.cleaned_files {
-            eprintln!("    {}", f.display());
-        }
-    }
-    print_untouched(&report.untouched_files);
+    print_uninstall_report(&uninstall_at(&layout)?);
     #[cfg(unix)]
     crate::apt_hook::uninstall_if_present();
     Ok(())
+}
+
+/// Remove one wrapper from the current account.
+///
+/// # Errors
+/// Returns an error if the wrapper cannot be removed.
+pub fn uninstall_wrapper(tool: Tool) -> Result<()> {
+    remove_wrapper(&layout_default()?, tool)
+}
+
+/// Remove wrappers and shell setup for a named Unix account. Only root may
+/// select another account. A command selection removes only that wrapper.
+///
+/// # Errors
+/// Returns an error if the account is unknown, access is denied, or cleanup fails.
+pub fn uninstall_for_user(user: &OsStr, tool: Option<Tool>) -> Result<()> {
+    #[cfg(unix)]
+    return accounts::uninstall(user, tool);
+    #[cfg(not(unix))]
+    {
+        let _ = (user, tool);
+        bail!("--user is available on Unix");
+    }
+}
+
+fn print_uninstall_report(report: &UninstallReport) {
+    eprintln!("Hood wrappers removed: {}", report.removed_shims);
+    print_untouched(&report.untouched_files);
+    if report.removed_shims > 0 || !report.cleaned_files.is_empty() {
+        eprintln!("Start a new shell to refresh command lookup.");
+    }
+}
+
+fn remove_wrapper(layout: &Layout, tool: Tool) -> Result<()> {
+    let name = tool.name();
+    let removed = unlink_shim(
+        layout,
+        &layout.shim_dir.join(if cfg!(windows) {
+            format!("{name}.exe")
+        } else {
+            name.to_owned()
+        }),
+    )?;
+    print_remove_wrapper(tool, removed);
+    Ok(())
+}
+
+fn print_remove_wrapper(tool: Tool, removed: bool) {
+    let name = tool.name();
+    if removed {
+        eprintln!("Removed Hood wrapper for {name}.");
+        eprintln!("Start a new shell to refresh command lookup.");
+    } else {
+        eprintln!("No Hood wrapper for {name}.");
+    }
+}
+
+fn unlink_shim(layout: &Layout, path: &Path) -> Result<bool> {
+    let managed = if layout.root {
+        fs::read_link(path).is_ok_and(|target| target == Path::new(ROOT_LAUNCHER_LINK))
+    } else {
+        is_hood_shim(path)
+    };
+    if !managed {
+        return Ok(false);
+    }
+    match fs::remove_file(path) {
+        Ok(()) => Ok(true),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e).with_context(|| format!("remove shim {}", path.display())),
+    }
 }
 
 /// Summary of what `uninstall_at` did.
@@ -347,12 +453,21 @@ pub(crate) struct UninstallReport {
 /// # Errors
 /// Filesystem errors when reading the shim directory or rewriting rc files.
 pub(crate) fn uninstall_at(layout: &Layout) -> Result<UninstallReport> {
+    uninstall_at_with_profile_check(layout, layout.root)
+}
+
+fn uninstall_at_with_profile_check(
+    layout: &Layout,
+    check_root_profiles: bool,
+) -> Result<UninstallReport> {
     let mut report = UninstallReport::default();
     // Before the directories below, which are removed only when empty.
-    match fs::remove_file(&layout.guard) {
-        Ok(()) => {}
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-        Err(e) => return Err(e).with_context(|| format!("remove {}", layout.guard.display())),
+    if !layout.root {
+        match fs::remove_file(&layout.guard) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e).with_context(|| format!("remove {}", layout.guard.display())),
+        }
     }
     if layout.shim_dir.is_dir() {
         for entry in fs::read_dir(&layout.shim_dir)
@@ -368,9 +483,7 @@ pub(crate) fn uninstall_at(layout: &Layout) -> Result<UninstallReport> {
                 .file_name()
                 .and_then(OsStr::to_str)
                 .is_some_and(|name| tool_from_argv0(name).is_some());
-            if shim_name && is_hood_shim(&path) {
-                fs::remove_file(&path)
-                    .with_context(|| format!("remove shim {}", path.display()))?;
+            if shim_name && unlink_shim(layout, &path)? {
                 report.removed_shims = report.removed_shims.saturating_add(1);
             }
         }
@@ -381,12 +494,21 @@ pub(crate) fn uninstall_at(layout: &Layout) -> Result<UninstallReport> {
         drop(fs::remove_dir(parent));
     }
     for rc in shell_configs(layout) {
-        match remove_shell_block(&rc).context("strip shim block")? {
+        #[cfg(unix)]
+        if check_root_profiles && root::check_profile(&rc).is_err() {
+            report
+                .untouched_files
+                .push((rc, "root profile is not safe to edit"));
+            continue;
+        }
+        match remove_shell_block_for(&rc, layout.root).context("strip shim block")? {
             Outcome::Written => report.cleaned_files.push(rc),
             Outcome::Unchanged => {}
             Outcome::Skipped(why) => report.untouched_files.push((rc, why)),
         }
     }
+    #[cfg(not(unix))]
+    let _ = check_root_profiles;
     Ok(report)
 }
 
@@ -429,13 +551,10 @@ fn install_link(dir: &Path, tool: &str, hood_bin: &Path, force: bool) -> Result<
     }
     // Built beside the shim and renamed over it, so a replaced shim is never
     // missing, even if this fails halfway.
-    let staged = dir.join(format!(".{tool}.hood-new"));
-    match fs::remove_file(&staged) {
-        Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
-            return Err(e).with_context(|| format!("remove leftover {}", staged.display()));
-        }
-        _ => {}
-    }
+    let staging = tempfile::Builder::new()
+        .prefix(".hood-link-")
+        .tempdir_in(dir)?;
+    let staged = staging.path().join(tool);
     std::os::unix::fs::symlink(hood_bin, &staged)
         .with_context(|| format!("symlink {} -> {}", staged.display(), hood_bin.display()))?;
     fs::rename(&staged, &link).with_context(|| format!("move {} into place", link.display()))
@@ -479,7 +598,16 @@ fn shell_configs(layout: &Layout) -> Vec<PathBuf> {
     if cfg!(windows) {
         powershell_profiles(&layout.documents)
     } else {
-        detect_shell_rcs_at(&layout.home)
+        let mut configs = detect_shell_rcs_at(&layout.home);
+        if layout.root {
+            configs.extend(
+                [".cshrc", ".tcshrc", ".login"]
+                    .map(|name| layout.home.join(name))
+                    .into_iter()
+                    .filter(|path| path.exists()),
+            );
+        }
+        configs
     }
 }
 
@@ -573,7 +701,15 @@ pub(crate) enum Outcome {
 ///
 /// A file hood cannot read as text, or whose markers do not pair up, is left
 /// exactly as it is: rewriting either could destroy lines the user wrote.
-fn edit_shell_config(rc_file: &Path, render: impl FnOnce(String) -> String) -> Result<Outcome> {
+fn edit_shell_config_for(
+    rc_file: &Path,
+    root: bool,
+    render: impl FnOnce(String) -> String,
+) -> Result<Outcome> {
+    #[cfg(unix)]
+    if root {
+        self::root::check_profile(rc_file)?;
+    }
     let existing = match fs::read(rc_file) {
         Ok(existing) => existing,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
@@ -584,7 +720,7 @@ fn edit_shell_config(rc_file: &Path, render: impl FnOnce(String) -> String) -> R
             "not UTF-8 text (a PowerShell profile saved as UTF-16?)",
         ));
     };
-    let Some(stripped) = strip_block(&existing) else {
+    let Some(stripped) = strip_block_for(&existing, root) else {
         return Ok(Outcome::Skipped(
             "its hood markers do not pair up; remove them by hand",
         ));
@@ -635,26 +771,42 @@ fn plain_path(path: &Path) -> String {
 fn write_shell_block(rc_file: &Path, layout: &Layout) -> Result<Outcome> {
     let shim_dir = &layout.shim_dir;
     let extension = rc_file.extension().and_then(|e| e.to_str()).unwrap_or("");
+    let (begin, end) = markers(layout.root);
     let block = if extension.eq_ignore_ascii_case("fish") {
         // `--path` sets this session's `$PATH` only: the default would store
         // the directory in a universal variable that outlives `hood uninstall`.
         let dir = fish_quote(&shim_dir.to_string_lossy());
         format!(
-            "{MARK_BEGIN}\nif type -q fish_add_path\n    fish_add_path --path --prepend --move {dir}\nelse\n    set -gx PATH {dir} $PATH\nend\n{MARK_END}\n",
+            "{begin}\nif type -q fish_add_path\n    fish_add_path --path --prepend --move {dir}\nelse\n    set -gx PATH {dir} $PATH\nend\n{end}\n",
         )
     } else if is_powershell(rc_file) {
         let dir = powershell_quote(&shim_dir.to_string_lossy());
         let guard = powershell_quote(&layout.guard.to_string_lossy());
         format!(
-            "{MARK_BEGIN}\n$env:Path = {dir} + ';' + $env:Path\nif (Test-Path -LiteralPath {guard}) {{ . {guard} }}\n{MARK_END}\n"
+            "{begin}\n$env:Path = {dir} + ';' + $env:Path\nif (Test-Path -LiteralPath {guard}) {{ . {guard} }}\n{end}\n"
         )
+    } else if matches!(
+        rc_file.file_name().and_then(OsStr::to_str),
+        Some(".cshrc" | ".tcshrc" | ".login")
+    ) {
+        // csh expands history even inside single quotes.
+        let raw = shim_dir.to_string_lossy();
+        if raw
+            .bytes()
+            .any(|byte| matches!(byte, b'\'' | b'!' | b'\\' | b'\n' | b'\r'))
+        {
+            return Ok(Outcome::Skipped(
+                "the shim path cannot be quoted in this shell",
+            ));
+        }
+        format!("{begin}\nset path = ( '{raw}' $path )\n{end}\n")
     } else {
         // Single-quote the literal dir (so spaces, `$`, `"` stay literal) and
         // concatenate the still-expanding "$PATH".
         let dir = posix_quote(&shim_dir.to_string_lossy());
-        format!("{MARK_BEGIN}\nexport PATH={dir}:\"$PATH\"\n{MARK_END}\n")
+        format!("{begin}\nexport PATH={dir}:\"$PATH\"\n{end}\n")
     };
-    edit_shell_config(rc_file, |mut text| {
+    edit_shell_config_for(rc_file, layout.root, |mut text| {
         // Match the file's own line endings; Windows profiles are often CRLF.
         let eol = if text.contains("\r\n") { "\r\n" } else { "\n" };
         if !text.is_empty() && !text.ends_with('\n') {
@@ -666,8 +818,16 @@ fn write_shell_block(rc_file: &Path, layout: &Layout) -> Result<Outcome> {
 }
 
 /// Remove the hood-marked block, if any.
-fn remove_shell_block(rc_file: &Path) -> Result<Outcome> {
-    edit_shell_config(rc_file, |text| text)
+fn remove_shell_block_for(rc_file: &Path, root: bool) -> Result<Outcome> {
+    edit_shell_config_for(rc_file, root, |text| text)
+}
+
+const fn markers(root: bool) -> (&'static str, &'static str) {
+    if root {
+        (ROOT_MARK_BEGIN, ROOT_MARK_END)
+    } else {
+        (MARK_BEGIN, MARK_END)
+    }
 }
 
 /// Remove every `MARK_BEGIN`…`MARK_END` block (inclusive), keeping every other
@@ -677,14 +837,15 @@ fn remove_shell_block(rc_file: &Path) -> Result<Outcome> {
 /// `None` when the markers do not pair up — a begin with no end, or a begin
 /// inside a block. That may be user text or a damaged file, and neither is
 /// permission to discard what follows the marker.
-fn strip_block(input: &str) -> Option<String> {
+fn strip_block_for(input: &str, root: bool) -> Option<String> {
+    let (begin, end) = markers(root);
     let mut out = String::with_capacity(input.len());
     let mut in_block = false;
     for line in input.split_inclusive('\n') {
         match (in_block, line.trim()) {
-            (false, MARK_BEGIN) => in_block = true,
-            (true, MARK_BEGIN) => return None,
-            (true, MARK_END) => in_block = false,
+            (false, marker) if marker == begin => in_block = true,
+            (true, marker) if marker == begin => return None,
+            (true, marker) if marker == end => in_block = false,
             (true, _) => {}
             (false, _) => out.push_str(line),
         }
@@ -757,6 +918,14 @@ mod tests {
     use super::*;
     #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt;
+
+    fn remove_shell_block(rc: &Path) -> Result<Outcome> {
+        remove_shell_block_for(rc, false)
+    }
+
+    fn strip_block(text: &str) -> Option<String> {
+        strip_block_for(text, false)
+    }
 
     #[test]
     fn tool_from_argv0_matches_basename() {
@@ -1157,7 +1326,15 @@ mod tests {
         fs::write(home.join(".zshrc"), "echo hi\n").unwrap();
         let layout = Layout::at_home(&home);
 
-        let report = install_at(&layout, &hood, false, "linux", bin.as_os_str()).unwrap();
+        let report = install_at(
+            &layout,
+            &hood,
+            false,
+            "linux",
+            bin.as_os_str(),
+            Tool::SHIMMABLE,
+        )
+        .unwrap();
         assert!(report.installed.contains(&"cargo"));
         assert!(report.skipped.contains(&"npm")); // not on staged PATH
         assert!(report.touched_files.iter().any(|p| p.ends_with(".zshrc")));
@@ -1187,7 +1364,7 @@ mod tests {
         let layout = Layout::at_home(&home);
 
         // On macOS, Linux/BSD system managers are not candidates at all.
-        let mac = install_at(&layout, &hood, false, "macos", empty_path).unwrap();
+        let mac = install_at(&layout, &hood, false, "macos", empty_path, Tool::SHIMMABLE).unwrap();
         for absent in [
             "pacman", "yay", "makepkg", "dnf", "rpm", "apk", "apt", "pkg",
         ] {
@@ -1201,7 +1378,8 @@ mod tests {
 
         // On Linux the Arch/RPM/Alpine/Debian managers are candidates;
         // FreeBSD's pkg is not.
-        let linux = install_at(&layout, &hood, false, "linux", empty_path).unwrap();
+        let linux =
+            install_at(&layout, &hood, false, "linux", empty_path, Tool::SHIMMABLE).unwrap();
         for present in ["pacman", "dnf", "rpm", "apk", "apt", "apt-get", "brew"] {
             assert!(
                 linux.skipped.contains(&present),
@@ -1227,7 +1405,15 @@ mod tests {
         let layout = Layout::at_home(&home);
 
         // pacman is implausible on macOS, but it's present, so it's installed.
-        let report = install_at(&layout, &hood, false, "macos", bin.as_os_str()).unwrap();
+        let report = install_at(
+            &layout,
+            &hood,
+            false,
+            "macos",
+            bin.as_os_str(),
+            Tool::SHIMMABLE,
+        )
+        .unwrap();
         assert!(report.installed.contains(&"pacman"));
         assert!(!report.skipped.contains(&"pacman"));
     }
@@ -1250,8 +1436,24 @@ mod tests {
         let layout = Layout::at_home(&home);
 
         // Install twice — second call should be idempotent.
-        install_at(&layout, &hood, false, "linux", bin.as_os_str()).unwrap();
-        install_at(&layout, &hood, false, "linux", bin.as_os_str()).unwrap();
+        install_at(
+            &layout,
+            &hood,
+            false,
+            "linux",
+            bin.as_os_str(),
+            Tool::SHIMMABLE,
+        )
+        .unwrap();
+        install_at(
+            &layout,
+            &hood,
+            false,
+            "linux",
+            bin.as_os_str(),
+            Tool::SHIMMABLE,
+        )
+        .unwrap();
         let after_install = fs::read_to_string(&zshrc).unwrap();
         assert_eq!(after_install.matches(MARK_BEGIN).count(), 1);
         assert!(layout.shim_dir.join("go").exists());
@@ -1279,7 +1481,7 @@ mod tests {
         fs::create_dir_all(&fish_dir).unwrap();
         let layout = Layout::at_home(&home);
 
-        install_at(&layout, &hood, false, "linux", empty_path).unwrap();
+        install_at(&layout, &hood, false, "linux", empty_path, Tool::SHIMMABLE).unwrap();
         let fish_cfg = fish_dir.join("config.fish");
         let content = fs::read_to_string(&fish_cfg).unwrap();
         assert!(content.contains("fish_add_path"));
@@ -1305,11 +1507,27 @@ mod tests {
         fs::create_dir_all(&home).unwrap();
         let layout = Layout::at_home(&home);
 
-        install_at(&layout, &hood1, false, "linux", bin.as_os_str()).unwrap();
+        install_at(
+            &layout,
+            &hood1,
+            false,
+            "linux",
+            bin.as_os_str(),
+            Tool::SHIMMABLE,
+        )
+        .unwrap();
         let target1 = fs::read_link(layout.shim_dir.join("npm")).unwrap();
         assert_eq!(target1, hood1);
 
-        install_at(&layout, &hood2, true, "linux", bin.as_os_str()).unwrap();
+        install_at(
+            &layout,
+            &hood2,
+            true,
+            "linux",
+            bin.as_os_str(),
+            Tool::SHIMMABLE,
+        )
+        .unwrap();
         let target2 = fs::read_link(layout.shim_dir.join("npm")).unwrap();
         assert_eq!(target2, hood2);
     }
@@ -1332,5 +1550,57 @@ mod tests {
         let report = uninstall_at(&layout).unwrap();
         assert_eq!(report.removed_shims, 1);
         assert!(stranger.exists(), "non-hood file must survive uninstall");
+    }
+
+    #[test]
+    fn removing_one_wrapper_preserves_other_wrappers_and_the_profile() {
+        let home = tempfile::tempdir().unwrap();
+        let layout = Layout::at_home(home.path());
+        let profile = home.path().join(".profile");
+        fs::write(&profile, "echo before\n").unwrap();
+        fs::create_dir_all(&layout.shim_dir).unwrap();
+        let hood = home.path().join("hood");
+        fs::write(&hood, "binary").unwrap();
+        install_link(&layout.shim_dir, "npm", &hood, false).unwrap();
+        install_link(&layout.shim_dir, "curl", &hood, false).unwrap();
+        write_shell_block(&profile, &layout).unwrap();
+        let before = fs::read(&profile).unwrap();
+
+        remove_wrapper(&layout, Tool::Npm).unwrap();
+        remove_wrapper(&layout, Tool::Npm).unwrap();
+
+        let suffix = if cfg!(windows) { ".exe" } else { "" };
+        assert!(!layout.shim_dir.join(format!("npm{suffix}")).exists());
+        assert!(layout.shim_dir.join(format!("curl{suffix}")).exists());
+        assert_eq!(fs::read(&profile).unwrap(), before);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn root_rollback_unlinks_wrappers_even_when_a_profile_is_unsafe() {
+        use std::os::unix::fs::symlink;
+
+        let home = tempfile::tempdir().unwrap();
+        let mut layout = Layout::at_home(home.path());
+        layout.root = true;
+        let profile = home.path().join(".profile");
+        fs::write(&profile, format!("{ROOT_MARK_BEGIN}\n{ROOT_MARK_END}\n")).unwrap();
+        fs::set_permissions(&profile, fs::Permissions::from_mode(0o666)).unwrap();
+        fs::create_dir_all(&layout.shim_dir).unwrap();
+        let wrapper = layout.shim_dir.join("pacman");
+        symlink(ROOT_LAUNCHER_LINK, &wrapper).unwrap();
+        let unrelated = layout.shim_dir.join("rpm");
+        symlink("/somewhere/else/hood", &unrelated).unwrap();
+
+        let report = uninstall_at(&layout).unwrap();
+        assert_eq!(report.removed_shims, 1);
+        assert!(wrapper.symlink_metadata().is_err());
+        assert!(unrelated.symlink_metadata().unwrap().is_symlink());
+        assert_eq!(report.untouched_files[0].0, profile);
+        assert!(
+            fs::read_to_string(profile)
+                .unwrap()
+                .contains(ROOT_MARK_BEGIN)
+        );
     }
 }

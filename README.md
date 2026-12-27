@@ -32,15 +32,19 @@ hood install
 
 From source (Rust 1.97+): run `make install` (`gmake` on FreeBSD) or `cargo build --release` on Windows, then `hood install`.
 
-Once installed: restart your shell to activate the shims; `hood uninstall` removes them. Then, keep using your usual commands on Linux, macOS, FreeBSD, illumos, and Windows.
+Restart your shell to activate the wrappers. Use `hood uninstall --command npm` to remove one, or `hood uninstall` to remove your wrappers and shell setup.
+
+On Unix, root can remove another account's wrappers with `hood uninstall --user alice`. Add `--command npm` to remove one wrapper and keep that account's shell setup.
 
 ## Protected commands
 
 | Ecosystem | Commands |
 | --- | --- |
 | Download tools | `curl`, `wget` |
-| Linux packages and source builds | `apt`, `apt-get`, `pacman`, `yay`, `paru`, `makepkg`, `dnf`, `yum`, `rpm`, `apk` |
+| Linux packages and source builds | `apt`, `apt-get`, `pacman`, `yay`, `paru`, `makepkg`, `dnf`, `yum`, `rpm`, `apk`, `zypper` |
 | FreeBSD packages | `pkg` |
+| OpenBSD and NetBSD packages | `pkg_add` |
+| OmniOS IPS packages | `pkg` |
 | Homebrew | `brew` |
 | JavaScript | `npm`, `npx`, `pnpm`, `pnpx`, `yarn`, `bun`, `bunx`, `rush`, `rushx` |
 | Python | `pip`, `pip3`, `pipx`, `uv`, `uvx`, `poetry`, `pdm` |
@@ -50,12 +54,19 @@ Only fetches are inspected; `npm test` and `cargo build` run untouched. npm, pnp
 
 In CI, prefix the command (`hood npm ci`), or wrap any proxy-aware tool with `hood exec -- <command>`. Use `hood rules` to inspect or update rules, and `hood check` to scan a script from stdin.
 
-### System package managers on Linux
+### System package managers
 
-When sudo uses `secure_path`, it can resolve the system package manager directly and skip Hood's user-installed wrappers.
+With a root-owned Hood installation, run `hood install --user root` as root to wrap supported package managers in root's shell. Pass `--command pacman` to install a single wrapper. Use `doas` if configured for the command, otherwise `sudo` if configured, or run the command in a root login shell opened with `su -`.
 
-- **Debian and Ubuntu.** `hood install --apt` configures apt to check packages before installing them, including `sudo apt install` and unattended upgrades. To skip a check once, run `sudo HOOD_BYPASS=3 apt install <package>`.
-- **Arch Linux.** If an administrator has installed Hood in a root-managed directory such as `/usr/local/bin`, use `sudo /usr/local/bin/hood pacman -Syu` to scan pacman's downloads. Hood supplies a temporary pacman config that lets pacman 7's download user reach the proxy. A custom `XferCommand` takes precedence, and `--sysroot` uses the guest's config.
+Root shell setup covers `pacman`, `dnf`, `yum`, remote downloads made by `rpm`, `apk`, and `zypper` on Linux, `pkg_add` on OpenBSD and NetBSD, and `pkg` on FreeBSD and OmniOS. Run `hood uninstall --user root --command pacman` as root to roll back one wrapper, or `hood uninstall --user root` to remove all of root's wrappers and shell setup. Each wrapper uses a root-owned Hood binary and a trusted system PATH. For a one-off recovery, invoke the package manager by its full system path.
+
+Direct commands such as `sudo pacman` may resolve the package manager through sudo's `secure_path`. To scan those downloads explicitly, run `sudo /usr/local/bin/hood pacman -Syu`, or use the equivalent `doas` command with a root-owned Hood binary.
+
+- **Debian and Ubuntu.** `hood install --apt` checks packages before installation, including unattended upgrades. `hood uninstall --apt` removes the system hook. To skip a check once, run `HOOD_BYPASS=3 apt install <package>` from a root shell.
+- **Arch Linux.** Hood supplies a temporary pacman config that lets pacman 7's download user reach the proxy. A custom `XferCommand` takes precedence, and `--sysroot` uses the guest's config. Install wrappers for `yay`, `paru`, and `makepkg` under your regular account.
+- **openSUSE.** Hood supplies a temporary repository configuration for HTTP and HTTPS downloads and uses `openssl` to prepare the proxy CA for libzypp. Service refreshes use Zypper's live configuration and run unscanned.
+- **NetBSD.** Root setup prefers pkgsrc's `pkg_add` in `/usr/pkg/sbin` when installed. Use `hood uninstall --user root --command pkg_add` as root to remove it. Coverage is for `pkg_add`. The `pkgin` frontend has no Hood wrapper.
+- **OmniOS.** With an RBAC profile that runs Hood as root, use `pfexec /usr/local/bin/hood install --user root --command pkg`. Roll back with `pfexec /usr/local/bin/hood uninstall --user root --command pkg`. A configured `sudo` or a root login shell also works. [OmniOS administration guide](https://omnios.org/info/getstarted)
 - **Nix and NixOS.** `hood exec -- nix …` can proxy HTTP(S) requests made by the Nix client. With a multi-user Nix install, the daemon uses its own proxy and CA settings. This leaves daemon downloads during commands such as `nix profile install` and `nixos-rebuild` outside the wrapper's coverage.
 
 ## How Hood decides
@@ -68,7 +79,6 @@ Set `HOOD_LOCAL=1` to skip OpenHash entirely.
 
 Tools we'd like to integrate with but still haven't found the ideal UX for are:
 
-- Zypper (OpenSUSE)
 - git
 - VSCode
 - JetBrains

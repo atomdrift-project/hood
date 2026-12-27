@@ -1,16 +1,14 @@
 //! RPM-family package managers. `dnf`, `yum`, and `zypper` run in CI
-//! containers as root; `rpm` runs anywhere `rpmbuild` exists. zypper runs
-//! unscanned, so its test checks that hood stays out of its way.
+//! containers as root; `rpm` runs anywhere `rpmbuild` exists.
 
 use std::ffi::OsStr;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use anyhow::Result;
+use anyhow::{Context, Result, ensure};
 
 use crate::{
-    Beamline, Invocation, Payload, TestOrigin, ToolHarness, find_file, helper, is_root,
-    path_binary, sha256_hex, skip, tool_binary,
+    Invocation, Payload, TestOrigin, ToolHarness, helper, is_root, path_binary, skip, tool_binary,
 };
 
 pub(crate) const TOOLS: &[&str] = &["rpm", "dnf", "yum", "zypper"];
@@ -27,7 +25,12 @@ BuildArch: noarch
 %description
 hood integration fixture
 
+%install
+mkdir -p %{buildroot}/usr/share
+echo hoodfix > %{buildroot}/usr/share/hoodfix-marker
+
 %files
+/usr/share/hoodfix-marker
 ";
 
 /// Build the fixture RPM under `work` and return the directory holding it.
@@ -218,14 +221,10 @@ async fn yum_downloads_package_through_hood() -> Result<()> {
     dnf_downloads("yum").await
 }
 
-/// `zypper install` runs straight through hood, unscanned and saying so:
-/// libzypp cannot be made to trust hood's certificate (see
-/// `Tool::unscanned`). Beamline rates the package hostile, so a run that hood
-/// did intercept would be blocked. The install goes into a throwaway root,
-/// with only the fixture repository configured; `keeppackages` leaves the
-/// fetched package in the run's cache.
+/// Install from an HTTPS repository into an isolated root. A direct run
+/// trusts the fixture origin; the wrapped run trusts hood's proxy.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn zypper_runs_unscanned() -> Result<()> {
+async fn zypper_installs_through_hood() -> Result<()> {
     let Some(binary) = tool_binary("zypper")? else {
         return Ok(());
     };
@@ -234,55 +233,57 @@ async fn zypper_runs_unscanned() -> Result<()> {
         return Ok(());
     }
     let harness = ToolHarness::new(&binary)?;
-    let Some(repo) = RpmRepo::spawn("zypper", &harness, true).await? else {
+    let Some(repo) = RpmRepo::spawn_tls("zypper", &harness).await? else {
         return Ok(());
     };
-    let dir = harness.dir("zypper-unscanned");
-    let repos = dir.join("repos.d");
-    fs::create_dir_all(&repos)?;
-    fs::write(
-        repos.join("hoodfix.repo"),
-        format!(
-            "[hoodfix]\nname=hoodfix\nbaseurl={}\nenabled=1\nautorefresh=1\ngpgcheck=0\nkeeppackages=1\ntype=rpm-md\n",
-            repo.url
-        ),
-    )?;
-    let invocation = Invocation::new(&dir)
-        .args(["--non-interactive", "--no-gpg-checks", "--root"])
-        .arg(dir.join("root"))
-        .arg("--reposd-dir")
-        .arg(repos)
-        .arg("--cache-dir")
-        .arg(dir.join("cache"))
-        .args(["install", "--no-recommends", "hoodfix"]);
+    let origin_ca = repo
+        .origin_ca
+        .as_ref()
+        .context("missing HTTPS fixture CA")?;
+    let ca_dir = harness.dir("origin-cas");
+    fs::create_dir(&ca_dir)?;
+    let hash = helper(
+        "openssl",
+        &[
+            OsStr::new("x509"),
+            OsStr::new("-subject_hash"),
+            OsStr::new("-noout"),
+            OsStr::new("-in"),
+            origin_ca.as_os_str(),
+        ],
+        &ca_dir,
+    )
+    .await?;
+    fs::copy(origin_ca, ca_dir.join(format!("{}.0", hash.trim())))?;
+    let conf = format!(
+        "[hoodfix]\nname=hoodfix\nbaseurl={}?ssl_capath={}\nenabled=1\nautorefresh=1\ngpgcheck=0\ntype=rpm-md\n",
+        repo.url,
+        ca_dir.display()
+    );
     harness
-        .beamline
-        .set(Beamline::Assesses, Some(sha256_hex(&repo.package)));
-    let (output, _) = harness
-        .hood("zypper", &invocation, &harness.no_models)
+        .exercise(
+            "zypper",
+            &binary,
+            |dir| {
+                let repos = dir.join("repos.d");
+                fs::create_dir(&repos)?;
+                fs::create_dir(dir.join("root"))?;
+                fs::write(repos.join("hoodfix.repo"), &conf)?;
+                Ok(Invocation::new(dir)
+                    .args(["--non-interactive", "--root"])
+                    .arg(dir.join("root"))
+                    .arg("--reposd-dir")
+                    .arg(repos)
+                    .arg("--cache-dir")
+                    .arg(dir.join("cache"))
+                    .args(["install", "--no-recommends", "hoodfix"])
+                    .env("SSL_CERT_FILE", origin_ca))
+            },
+            repo.payload(),
+            |run| run.dir.join("root/usr/share/hoodfix-marker").is_file(),
+        )
         .await?;
-    harness.beamline.set(Beamline::Assesses, None);
-    assert!(
-        output.status.success(),
-        "hood+zypper failed\nstdout:\n{}\nstderr:\n{}",
-        output.stdout,
-        output.stderr,
-    );
-    assert!(
-        output
-            .stderr
-            .contains("hood: zypper downloads are not scanned"),
-        "hood+zypper did not say it ran unscanned:\n{}",
-        output.stderr,
-    );
-    assert!(
-        !output.stderr.contains("hood proxy listening"),
-        "hood+zypper started the proxy:\n{}",
-        output.stderr,
-    );
-    assert!(
-        find_file(&dir.join("cache"), &|name| name == RPM).is_some(),
-        "zypper did not fetch the package"
-    );
+    let saved = fs::read_to_string(harness.dir("zypper-known-good-0/repos.d/hoodfix.repo"))?;
+    ensure!(saved == conf, "zypper changed the caller's repository");
     Ok(())
 }

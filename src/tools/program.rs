@@ -186,6 +186,13 @@ pub(crate) fn resolve_binary_in_path(
                 && current_exe
                     .is_none_or(|current| candidate.canonicalize().ok().as_deref() != Some(current))
             {
+                #[cfg(unix)]
+                {
+                    if let Some(binary) = crate::install::trusted_shim_binary(candidate) {
+                        return Some(binary);
+                    }
+                }
+                #[cfg(not(unix))]
                 return Some(candidate);
             }
         }
@@ -239,6 +246,13 @@ pub async fn run_tool(
 ) -> Result<i32> {
     let binary = program.resolve(shim_dir)?;
     let mut command = Command::new(&*binary);
+    #[cfg(unix)]
+    if let Some(tool) = program.tool()
+        && binary.file_name() != Some(OsStr::new(tool.name()))
+    {
+        // Keep a tool's alias when the root shim resolves its symlink.
+        command.arg0(tool.name());
+    }
     let args = match env {
         Some(PreparedChildEnv { env, .. }) if program.tool() == Some(Tool::Pacman) => {
             if let Some(curl) = resolve_real_binary("curl", shim_dir) {
@@ -254,9 +268,18 @@ pub async fn run_tool(
             env.dnf_args(args)
         }
         Some(PreparedChildEnv { env, .. })
-            if matches!(program.tool(), Some(Tool::Apt | Tool::AptGet)) =>
+            if cfg!(target_os = "linux")
+                && matches!(program.tool(), Some(Tool::Apt | Tool::AptGet)) =>
         {
             env.apt_args(args)?
+        }
+        Some(PreparedChildEnv { env, .. }) if program.tool() == Some(Tool::Zypper) => {
+            super::zypper::args(&binary, env, args).await?
+        }
+        Some(PreparedChildEnv { env, .. })
+            if cfg!(target_os = "illumos") && program.tool() == Some(Tool::Pkg) =>
+        {
+            env.ips_args(args)
         }
         _ => args,
     };
@@ -264,6 +287,10 @@ pub async fn run_tool(
     if let Some(PreparedChildEnv { env, .. }) = env {
         command.args(env.args_for_program(program));
         command.envs(env.vars_for_program(program));
+        #[cfg(target_os = "openbsd")]
+        if program.tool() == Some(Tool::PkgAdd) {
+            command.env("FETCH_CMD", env.pkg_add_fetcher()?);
+        }
     }
     // The child inherits stdio, so the tool talks to the user's terminal.
     let mut child = command

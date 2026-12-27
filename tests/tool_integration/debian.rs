@@ -120,7 +120,7 @@ async fn downloads_package(tool: &str) -> Result<()> {
         .args(options.clone())
         .arg("update")
         .env("SSL_CERT_FILE", &origin_ca);
-    let (output, _) = harness.hood(tool, &update, &harness.no_models).await?;
+    let (output, _) = harness.hood(tool, &update, &harness.no_assets).await?;
     assert_success(tool, &output);
     assert_forwarded(tool, &output, "/repo/Packages");
 

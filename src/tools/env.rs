@@ -85,6 +85,45 @@ impl PreparedChildEnv {
 }
 
 impl ChildEnv {
+    pub(super) fn ca_pem_path(&self) -> &Path {
+        &self.ca_pem_path
+    }
+
+    /// OpenBSD `pkg_add` runs its fetcher as `_pkgfetch` with a restricted
+    /// environment. Pass the CA to `ftp` explicitly through its fetch command.
+    #[cfg(target_os = "openbsd")]
+    pub(super) fn pkg_add_fetcher(&self) -> Result<PathBuf> {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let fetcher = self.dir.join("hood-ftp");
+        // pkg_add uses both word splitting and shell execution for FETCH_CMD.
+        anyhow::ensure!(
+            fetcher
+                .as_os_str()
+                .as_encoded_bytes()
+                .iter()
+                .all(|byte| { byte.is_ascii_alphanumeric() || b"/._-".contains(byte) }),
+            "pkg_add cannot use the fetcher path {}",
+            fetcher.display()
+        );
+        std::fs::write(
+            &fetcher,
+            b"#!/bin/sh\nexec /usr/bin/ftp -S \"cafile=${0%/*}/hood-ca.pem\" \"$@\"\n",
+        )
+        .context("write pkg_add fetcher")?;
+        std::fs::set_permissions(&fetcher, std::fs::Permissions::from_mode(0o755))
+            .context("chmod pkg_add fetcher")?;
+        Ok(fetcher)
+    }
+
+    /// IPS reads its HTTPS CA from a global transport option.
+    pub(super) fn ips_args(&self, mut args: Vec<OsString>) -> Vec<OsString> {
+        let mut ca = OsString::from("ssl_ca_file=");
+        ca.push(&self.ca_pem_path);
+        args.splice(..0, [OsString::from("-D"), ca]);
+        args
+    }
+
     /// Build the env-var overlay for a given tool.
     #[must_use]
     pub fn vars_for(&self, tool: Tool) -> BTreeMap<&'static str, OsString> {
@@ -225,8 +264,7 @@ impl ChildEnv {
             // apt, so pacman, dnf and apt are pointed at hood's CA through
             // their own settings instead (`ChildEnv::pacman_args`,
             // `ChildEnv::dnf_args`, `ChildEnv::apt_args`).
-            // zypper's libzypp takes a CA directory only from each repository
-            // URL's `ssl_capath`, which hood does not yet set.
+            // Zypper uses a per-repository CA directory via `ssl_capath`.
             TrustProfile::SystemCurl => {
                 out.insert("CURL_CA_BUNDLE", ca.clone());
                 out.insert("SSL_CERT_FILE", ca.clone());

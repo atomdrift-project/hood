@@ -1708,7 +1708,7 @@ fn free_space(dir: &std::path::Path) -> Option<u64> {
 
 /// Free space is not measured off Unix; the configured cap stands.
 #[cfg(not(unix))]
-fn free_space(_dir: &std::path::Path) -> Option<u64> {
+const fn free_space(_dir: &std::path::Path) -> Option<u64> {
     None
 }
 

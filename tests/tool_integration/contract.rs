@@ -36,10 +36,12 @@ const fn fetching_args(tool: Tool) -> &'static [&'static str] {
         Tool::Pacman => &["-Syu"],
         Tool::Yay | Tool::Paru => &["-S", "hoodfix"],
         Tool::Makepkg => &["--syncdeps"],
-        Tool::Brew | Tool::Dnf | Tool::Yum | Tool::Apt | Tool::AptGet => &["install", "jq"],
+        Tool::Brew | Tool::Dnf | Tool::Yum | Tool::Apt | Tool::AptGet | Tool::Pkg => {
+            &["install", "jq"]
+        }
         Tool::Zypper => &["download", "jq"],
         Tool::Rpm => &["-qp", "https://example.invalid/x.rpm"],
-        Tool::Pkg => &["fetch", "jq"],
+        Tool::PkgAdd => &["jq"],
         Tool::Apk => &["add", "jq"],
     }
 }
@@ -64,6 +66,7 @@ async fn every_supported_command_is_intercepted_with_stand_ins() -> Result<()> {
             format!(
                 "@echo off\r\n\
                  if \"%~1\"==\"env\" (echo direct& echo off& exit /b 0)\r\n\
+                 if \"%~3\"==\"repos\" if \"%~4\"==\"--export\" exit /b 0\r\n\
                  break>\"%HOOD_STAND_IN_ARGV%\"\r\n\
                  :args\r\n\
                  if \"%~1\"==\"\" goto fetch\r\n\
@@ -79,7 +82,7 @@ async fn every_supported_command_is_intercepted_with_stand_ins() -> Result<()> {
         (
             "",
             format!(
-                "#!/bin/sh\nif [ \"$1\" = env ]; then printf 'direct\\noff\\n'; exit 0; fi\nprintf '%s\\n' \"$@\" > \"$HOOD_STAND_IN_ARGV\"\nexec '{}' -fsS -o \"$HOOD_STAND_IN_OUT\" \"$HOOD_STAND_IN_URL\"\n",
+                "#!/bin/sh\nif [ \"$1\" = env ]; then printf 'direct\\noff\\n'; exit 0; fi\nif [ \"$3\" = repos ] && [ \"$4\" = --export ]; then exit 0; fi\nprintf '%s\\n' \"$@\" > \"$HOOD_STAND_IN_ARGV\"\nexec '{}' -fsS -o \"$HOOD_STAND_IN_OUT\" \"$HOOD_STAND_IN_URL\"\n",
                 curl.display(),
             ),
         )
@@ -114,11 +117,6 @@ async fn every_supported_command_is_intercepted_with_stand_ins() -> Result<()> {
         if *tool == Tool::Go && cfg!(windows) {
             continue;
         }
-        // A tool hood runs unscanned is never intercepted; its own test
-        // (`rpm::zypper_runs_unscanned`) covers that.
-        if tool.unscanned().is_some() {
-            continue;
-        }
         let origin_url = if *tool == Tool::Go && cfg!(target_os = "macos") {
             origin.go_url()
         } else {
@@ -130,7 +128,7 @@ async fn every_supported_command_is_intercepted_with_stand_ins() -> Result<()> {
             .beamline
             .set(Beamline::Assesses, Some(sha256_hex(TOOL_MARKER.as_bytes())));
         let blocked = invocation(name, args, "known-bad", &url)?;
-        let (output, _) = harness.hood(name, &blocked, &harness.no_models).await?;
+        let (output, _) = harness.hood(name, &blocked, &harness.no_assets).await?;
         assert_blocked(name, &output, &url, "hostile");
         assert!(
             !blocked.cwd.join("out").is_file(),
@@ -140,22 +138,33 @@ async fn every_supported_command_is_intercepted_with_stand_ins() -> Result<()> {
         harness.beamline.set(Beamline::Assesses, None);
         let allowed = invocation(name, args, "known-good", &url)?;
         let dir = allowed.cwd.clone();
-        let (output, _) = harness.hood(name, &allowed, &harness.no_models).await?;
+        let (output, _) = harness.hood(name, &allowed, &harness.no_assets).await?;
         assert_success(name, &output);
         assert_forwarded(name, &output, &url);
         assert_eq!(fs::read_to_string(dir.join("out"))?, TOOL_MARKER, "{name}");
         let recorded = fs::read_to_string(dir.join("argv"))?;
-        let received: Vec<&str> = recorded.lines().collect();
-        // hood leads pacman's arguments with a config of its own, where the
-        // host has a pacman.conf to copy.
-        let received = match received.as_slice() {
-            ["--config", _, rest @ ..] if *tool == Tool::Pacman => rest,
-            all => all,
-        };
-        assert!(
-            received.starts_with(args),
-            "{name} received {received:?}, expected it to start with {args:?}"
-        );
+        assert_recorded_args(*tool, args, &recorded);
     }
     Ok(())
+}
+
+/// Verify the original arguments after any prepended trust settings.
+fn assert_recorded_args(tool: Tool, args: &[&str], recorded: &str) {
+    let received: Vec<&str> = recorded.lines().collect();
+    let received = match received.as_slice() {
+        ["--config", _, rest @ ..] if tool == Tool::Pacman => rest,
+        ["--reposd-dir", _, rest @ ..] if tool == Tool::Zypper => rest,
+        ["-D", ca, rest @ ..]
+            if cfg!(target_os = "illumos")
+                && tool == Tool::Pkg
+                && ca.starts_with("ssl_ca_file=") =>
+        {
+            rest
+        }
+        all => all,
+    };
+    assert!(
+        received.starts_with(args),
+        "{tool} received {received:?}, expected it to start with {args:?}"
+    );
 }

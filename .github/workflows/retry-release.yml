@@ -1,0 +1,64 @@
+# A hosted runner can fail to pick up a job before any of its steps run.
+# GitHub can only rerun a completed workflow, so handle that failure here.
+name: retry release
+
+on:
+  workflow_run:
+    workflows: [release]
+    types: [completed]
+
+permissions: {}
+
+jobs:
+  retry:
+    name: retry signing preflight
+    if: >-
+      github.event.workflow_run.conclusion == 'failure' &&
+      github.event.workflow_run.run_attempt == 1 &&
+      github.event.workflow_run.path == '.github/workflows/release.yml' &&
+      github.event.workflow_run.head_repository.id == github.event.repository.id
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      actions: write
+      checks: read
+    concurrency:
+      group: retry-release-${{ github.event.workflow_run.id }}
+      cancel-in-progress: false
+    steps:
+      - name: Rerun failed jobs after a hosted runner acquisition failure
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_RUN_ID: ${{ github.event.workflow_run.id }}
+        run: |
+          set -euo pipefail
+          release_run="repos/$GITHUB_REPOSITORY/actions/runs/$RELEASE_RUN_ID"
+          preflight_id="$(gh api --paginate "$release_run/attempts/1/jobs?per_page=100" --jq '
+            .jobs[] | select(.name == "signing preflight" and .conclusion == "cancelled") | .id
+          ')"
+          if [ -z "$preflight_id" ]; then
+            echo "Signing preflight was not cancelled."
+            exit 0
+          fi
+
+          runner_failure="$(gh api --paginate "repos/$GITHUB_REPOSITORY/check-runs/$preflight_id/annotations?per_page=100" --jq '
+            .[] | select(.annotation_level == "failure") | .message
+            | select(startswith("The job was not acquired by Runner of type hosted"))
+          ')"
+          if [ -z "$runner_failure" ]; then
+            echo "Signing preflight has no hosted runner acquisition failure."
+            exit 0
+          fi
+
+          # A maintainer may already have rerun the release while this job queued.
+          first_attempt_still_failed="$(gh api "$release_run" --jq '
+            .run_attempt == 1 and .status == "completed" and .conclusion == "failure"
+          ')"
+          if [ "$first_attempt_still_failed" != true ]; then
+            echo "The first failed attempt is no longer the latest completed run."
+            exit 0
+          fi
+
+          echo "Signing preflight could not acquire a hosted runner. Retrying release run $RELEASE_RUN_ID."
+          gh run rerun "$RELEASE_RUN_ID" --repo "$GITHUB_REPOSITORY" --failed

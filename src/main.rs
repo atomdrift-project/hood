@@ -369,6 +369,13 @@ async fn run(command: Command, verbose: bool) -> Result<i32> {
         Dispatch::Intercept(child_args) => child_args,
     };
 
+    if let Some(tool) = program.tool()
+        && let Some(reason) = tool.binary_unscanned_reason(shim_dir.as_deref())
+    {
+        eprintln!("hood: {} downloads are not scanned: {reason}", tool.name());
+        return run_tool(&program, child_args, None, shim_dir.as_deref()).await;
+    }
+
     let policy = resolve_policy();
     // Go reads SSL_CERT_FILE only on Unix systems other than macOS; macOS and
     // Windows consult the system store alone, so they get the loopback bridge.

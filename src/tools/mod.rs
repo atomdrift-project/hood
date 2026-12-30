@@ -8,6 +8,7 @@
 
 mod dispatch;
 mod env;
+mod go_buildinfo;
 mod program;
 mod zypper;
 
@@ -230,6 +231,23 @@ tools! {
     /// `zig build` fetches missing `build.zig.zon` dependencies, and its steps
     /// may run any tool, so they get every trust variable.
     Zig => spec("zig", Everywhere, TrustProfile::Exec, Fetch::verbs(&["build", "fetch"])),
+    /// Ansible Galaxy CLI (Python). Uses Python's `urllib`/`ssl` (`SSL_CERT_FILE`)
+    /// and `git` (`GIT_SSL_CAINFO`) for collection and role installs.
+    AnsibleGalaxy => spec(
+        "ansible-galaxy",
+        Everywhere,
+        TrustProfile::Pdm,
+        Fetch::verbs(&["install", "download", "verify"]),
+    ),
+    /// Terraform CLI (Go). Downloads providers and modules via Go's HTTP stack
+    /// (`SSL_CERT_FILE`, supported on macOS and Windows from Go 1.27) and `git`.
+    Terraform => spec("terraform", Everywhere, TrustProfile::GoTool, Fetch::verbs(TERRAFORM_FETCHES)),
+    /// `OpenTofu` CLI (Go). Shares Terraform's provider/module fetch verbs and
+    /// network stack.
+    Tofu => spec("tofu", Everywhere, TrustProfile::GoTool, Fetch::verbs(TERRAFORM_FETCHES)),
+    /// Pulumi CLI (Go). Downloads provider plugins and templates, and runs
+    /// language package managers; exempts loopback for local gRPC IPC.
+    Pulumi => spec("pulumi", Everywhere, TrustProfile::Pulumi, Fetch::verbs(PULUMI_FETCHES)),
     /// Homebrew (curl-backed).
     Brew => spec("brew", MacosAndLinux, TrustProfile::Brew, Fetch::verbs(&[
         "install", "upgrade", "reinstall", "fetch", "tap", "bundle", "update", "up",
@@ -280,6 +298,18 @@ tools! {
 }
 
 const PIP_FETCHES: &[&str] = &["install", "download", "wheel", "lock"];
+
+/// Terraform and `OpenTofu` share a verb vocabulary; these fetch providers or
+/// modules without sitting in front of `plan`/`apply` cloud API traffic.
+const TERRAFORM_FETCHES: &[&str] = &["init", "get", "providers"];
+
+/// Pulumi commands that download plugins, packages, templates, or language
+/// dependencies — including stack lifecycle verbs that auto-acquire missing
+/// plugins on demand.
+const PULUMI_FETCHES: &[&str] = &[
+    "install", "new", "plugin", "package", "up", "update", "preview", "pre", "refresh", "destroy",
+    "down", "import", "convert", "watch",
+];
 
 /// dnf and yum share a verb vocabulary; these pull packages or metadata.
 const DNF_FETCHES: &[&str] = &[
@@ -350,6 +380,23 @@ impl Tool {
     #[must_use]
     pub const fn unscanned(self) -> Option<&'static str> {
         None
+    }
+
+    /// Why a specific installed binary for `self` must run unscanned on this
+    /// platform, if any.
+    ///
+    /// Standalone Go CLIs (`terraform`, `tofu`, `pulumi`) honor `SSL_CERT_FILE`
+    /// on macOS and Windows only from Go 1.27 onward; older binaries reject
+    /// hood's ephemeral CA on every HTTPS request.
+    #[must_use]
+    pub fn binary_unscanned_reason(self, shim_dir: Option<&std::path::Path>) -> Option<String> {
+        if !cfg!(any(target_os = "macos", windows))
+            || !matches!(self, Self::Terraform | Self::Tofu | Self::Pulumi)
+        {
+            return None;
+        }
+        let binary = resolve_real_binary(self.name(), shim_dir)?;
+        go_buildinfo::ssl_cert_file_unsupported_reason(&binary)
     }
 
     /// The tool named `name`, if hood wraps one.
@@ -438,6 +485,10 @@ mod tests {
             Tool::Go,
             Tool::Pip,
             Tool::Zig,
+            Tool::AnsibleGalaxy,
+            Tool::Terraform,
+            Tool::Tofu,
+            Tool::Pulumi,
         ] {
             for os in ["macos", "linux", "windows", "freebsd"] {
                 assert!(t.plausible_on(os), "{t:?} should be plausible on {os}");

@@ -936,6 +936,10 @@ mod tests {
         assert_eq!(tool_from_argv0("pdm"), Some(Tool::Pdm));
         assert_eq!(tool_from_argv0("/usr/local/bin/cargo"), Some(Tool::Cargo));
         assert_eq!(tool_from_argv0("zig"), Some(Tool::Zig));
+        assert_eq!(tool_from_argv0("ansible-galaxy"), Some(Tool::AnsibleGalaxy));
+        assert_eq!(tool_from_argv0("terraform"), Some(Tool::Terraform));
+        assert_eq!(tool_from_argv0("tofu"), Some(Tool::Tofu));
+        assert_eq!(tool_from_argv0("pulumi"), Some(Tool::Pulumi));
         assert_eq!(tool_from_argv0("./brew"), Some(Tool::Brew));
         assert_eq!(tool_from_argv0("npm.exe"), Some(Tool::Npm));
     }

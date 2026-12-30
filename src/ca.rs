@@ -78,6 +78,7 @@ impl Ca {
     pub(crate) fn generate() -> Result<Self> {
         let mut params = CertificateParams::default();
         params.is_ca = IsCa::Ca(rcgen::BasicConstraints::Constrained(0));
+        params.use_authority_key_identifier_extension = true;
         // Five minutes back tolerates a client clock running behind ours.
         let now = OffsetDateTime::now_utc();
         params.not_before = now - Duration::minutes(5);
@@ -146,6 +147,7 @@ impl Ca {
         params.subject_alt_names = vec![san];
         params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
         params.key_usages = vec![KeyUsagePurpose::DigitalSignature];
+        params.use_authority_key_identifier_extension = true;
         params.not_before = self.inner.not_before;
         params.not_after = self.inner.not_after;
         let mut dn = DistinguishedName::new();
@@ -247,6 +249,22 @@ mod tests {
         let ca = Ca::generate().unwrap();
         let leaf = ca.leaf_for("127.0.0.1").unwrap();
         assert_eq!(leaf.cert.len(), 2, "leaf + root in chain");
+    }
+
+    /// Python 3.13+ enables `VERIFY_X509_STRICT`, which rejects leaf
+    /// certificates missing an Authority Key Identifier (OID 2.5.29.35).
+    #[test]
+    fn leaf_includes_authority_key_identifier() {
+        const AKI_OID_DER: [u8; 5] = [0x06, 0x03, 0x55, 0x1d, 0x23];
+        let ca = Ca::generate().unwrap();
+        let leaf = ca.leaf_for("galaxy.ansible.com").unwrap();
+        assert!(
+            leaf.cert[0]
+                .as_ref()
+                .windows(AKI_OID_DER.len())
+                .any(|w| w == AKI_OID_DER),
+            "leaf certificate must carry an Authority Key Identifier extension"
+        );
     }
 
     #[test]

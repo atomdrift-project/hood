@@ -25,10 +25,12 @@ pub(super) enum TrustProfile {
     Requests,
     Pdm,
     Go,
+    GoTool,
     Cargo,
     Brew,
     SystemCurl,
     Yay,
+    Pulumi,
     Exec,
 }
 
@@ -208,8 +210,9 @@ impl ChildEnv {
                 out.insert("REQUESTS_CA_BUNDLE", ca);
             }
             TrustProfile::Pdm => {
-                // PDM documents both variables as CA-bundle overrides. Keep
-                // the user's index and credential configuration untouched.
+                // PDM and ansible-galaxy honor standard OpenSSL/requests CA
+                // overrides. Keep the user's index and credential configuration
+                // untouched.
                 out.insert("REQUESTS_CA_BUNDLE", ca.clone());
                 out.insert("CURL_CA_BUNDLE", ca.clone());
                 out.insert("SSL_CERT_FILE", ca);
@@ -229,6 +232,17 @@ impl ChildEnv {
                     // and Windows use the bridge instead.
                     out.insert("SSL_CERT_FILE", ca);
                 }
+            }
+            TrustProfile::GoTool => {
+                // Standalone Go CLIs (terraform, tofu) read SSL_CERT_FILE on
+                // Unix and, starting with Go 1.27, on macOS and Windows. Set
+                // `x509sslcertoverrideplatform=1` so Go 1.27+ binaries whose
+                // `go.mod` still targets an older Go version also honor it.
+                out.insert("SSL_CERT_FILE", ca);
+                out.insert(
+                    "GODEBUG",
+                    OsString::from("x509usefallbackroots=1,x509sslcertoverrideplatform=1"),
+                );
             }
             TrustProfile::Cargo => {
                 // CARGO_HTTP_CAINFO is the documented cargo override.
@@ -279,39 +293,59 @@ impl ChildEnv {
                 out.insert("SSL_CA_CERT_FILE", ca);
                 out.insert("GODEBUG", OsString::from("x509usefallbackroots=1"));
             }
+            TrustProfile::Pulumi => {
+                // Pulumi spawns language runtimes, package managers, and
+                // providers, so give children every trust variable. Exempt
+                // loopback so local gRPC IPC between the CLI engine, language
+                // host, and providers never routes through hood's HTTP/1.1 proxy.
+                self.insert_exec_trust(&mut out, &ca, &proxy);
+                let loopback = OsString::from("127.0.0.1,localhost,::1");
+                out.insert("no_proxy", loopback.clone());
+                out.insert("NO_PROXY", loopback);
+            }
             TrustProfile::Exec => {
-                // Set every flavor we know about so whatever the user runs
-                // has a reasonable shot at trusting us.
-                out.insert("CURL_CA_BUNDLE", ca.clone());
-                out.insert("SSL_CERT_FILE", ca.clone());
-                out.insert("SSL_CA_CERT_FILE", ca.clone());
-                out.insert("NODE_EXTRA_CA_CERTS", ca.clone());
-                out.insert("PIP_CERT", ca.clone());
-                out.insert("UV_CA_CERT", ca.clone());
-                out.insert("REQUESTS_CA_BUNDLE", ca.clone());
-                out.insert("POETRY_REQUESTS_CA_BUNDLE", ca.clone());
-                out.insert("CARGO_HTTP_CAINFO", ca.clone());
-                out.insert("CARGO_HTTP_PROXY", proxy.clone());
-                if cfg!(windows) {
-                    // As for the cargo shim: Schannel has no revocation
-                    // endpoint to check for hood's per-run certificate.
-                    out.insert("CARGO_HTTP_CHECK_REVOKE", OsString::from("false"));
-                }
-                out.insert("npm_config_cafile", ca);
-                out.insert("npm_config_proxy", proxy.clone());
-                out.insert("npm_config_https_proxy", proxy);
-                out.insert("npm_config_noproxy", OsString::from(NPM_NOPROXY));
-                // A script under `hood exec` may well call brew.
-                out.insert("HOMEBREW_CURLRC", self.brew_curlrc_path.clone().into());
-                // Unix-only: Go reads neither SSL_CERT_FILE nor this GODEBUG on
-                // macOS or Windows, where it trusts only the system store. The
-                // `go` shim handles those through the loopback bridge, but an
-                // arbitrary Go binary under `hood exec` on macOS/Windows cannot
-                // be made to trust the per-run CA and is not covered.
-                out.insert("GODEBUG", OsString::from("x509usefallbackroots=1"));
+                self.insert_exec_trust(&mut out, &ca, &proxy);
             }
         }
         out
+    }
+
+    /// Set every CA and proxy variable hood knows so arbitrary child tools
+    /// (build scripts, language runtimes, package managers) trust hood.
+    fn insert_exec_trust(
+        &self,
+        out: &mut BTreeMap<&'static str, OsString>,
+        ca: &OsString,
+        proxy: &OsString,
+    ) {
+        out.insert("CURL_CA_BUNDLE", ca.clone());
+        out.insert("SSL_CERT_FILE", ca.clone());
+        out.insert("SSL_CA_CERT_FILE", ca.clone());
+        out.insert("NODE_EXTRA_CA_CERTS", ca.clone());
+        out.insert("PIP_CERT", ca.clone());
+        out.insert("UV_CA_CERT", ca.clone());
+        out.insert("REQUESTS_CA_BUNDLE", ca.clone());
+        out.insert("POETRY_REQUESTS_CA_BUNDLE", ca.clone());
+        out.insert("CARGO_HTTP_CAINFO", ca.clone());
+        out.insert("CARGO_HTTP_PROXY", proxy.clone());
+        if cfg!(windows) {
+            // As for the cargo shim: Schannel has no revocation
+            // endpoint to check for hood's per-run certificate.
+            out.insert("CARGO_HTTP_CHECK_REVOKE", OsString::from("false"));
+        }
+        out.insert("npm_config_cafile", ca.clone());
+        out.insert("npm_config_proxy", proxy.clone());
+        out.insert("npm_config_https_proxy", proxy.clone());
+        out.insert("npm_config_noproxy", OsString::from(NPM_NOPROXY));
+        // A script under `hood exec` may well call brew.
+        out.insert("HOMEBREW_CURLRC", self.brew_curlrc_path.clone().into());
+        // Go reads SSL_CERT_FILE on Unix and from Go 1.27 on macOS/Windows;
+        // enabling `x509sslcertoverrideplatform=1` covers Go 1.27+ binaries
+        // compiled against an older `go.mod` (such as pulumi).
+        out.insert(
+            "GODEBUG",
+            OsString::from("x509usefallbackroots=1,x509sslcertoverrideplatform=1"),
+        );
     }
 }
 
@@ -1066,6 +1100,34 @@ mod tests {
             );
             assert!(v.contains_key("https_proxy"), "{tool:?} proxy");
         }
+    }
+
+    #[test]
+    fn iac_tools_configure_appropriate_trust_and_loopback_bypass() {
+        let env = fake_env();
+
+        let galaxy = env.vars_for(Tool::AnsibleGalaxy);
+        assert_eq!(galaxy, env.vars_for(Tool::Pdm));
+
+        for tool in [Tool::Terraform, Tool::Tofu] {
+            let v = env.vars_for(tool);
+            assert!(v.contains_key("SSL_CERT_FILE"), "{tool:?}");
+            assert!(v.contains_key("GIT_SSL_CAINFO"), "{tool:?}");
+            assert_eq!(v.get("NO_PROXY"), Some(&OsString::new()), "{tool:?}");
+        }
+
+        let pulumi = env.vars_for(Tool::Pulumi);
+        assert!(pulumi.contains_key("SSL_CERT_FILE"));
+        assert!(pulumi.contains_key("NODE_EXTRA_CA_CERTS"));
+        assert!(pulumi.contains_key("PIP_CERT"));
+        assert_eq!(
+            pulumi.get("NO_PROXY"),
+            Some(&OsString::from("127.0.0.1,localhost,::1"))
+        );
+        assert_eq!(
+            pulumi.get("no_proxy"),
+            Some(&OsString::from("127.0.0.1,localhost,::1"))
+        );
     }
 
     #[test]

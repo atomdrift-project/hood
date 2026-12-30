@@ -33,6 +33,9 @@ const fn fetching_args(tool: Tool) -> &'static [&'static str] {
         Tool::Go => &["get", "example.com/module"],
         Tool::Cargo => &["fetch"],
         Tool::Zig => &["fetch", "https://example.invalid/pkg.tar.gz"],
+        Tool::AnsibleGalaxy => &["collection", "install", "community.general"],
+        Tool::Terraform | Tool::Tofu => &["init"],
+        Tool::Pulumi => &["up"],
         Tool::Pacman => &["-Syu"],
         Tool::Yay | Tool::Paru => &["-S", "hoodfix"],
         Tool::Makepkg => &["--syncdeps"],
@@ -109,15 +112,19 @@ async fn every_supported_command_is_intercepted_with_stand_ins() -> Result<()> {
     for tool in Tool::SHIMMABLE {
         let name = tool.name();
         let args = fetching_args(*tool);
-        // hood routes `go` through the loopback bridge and exempts loopback
-        // from the child's proxy, so a loopback stand-in cannot be intercepted.
-        // macOS works around this with go_url()'s unspecified address; Windows
-        // cannot connect to 0.0.0.0, so skip go there. Its interception is
-        // covered by `toolchain::go_mod_download_runs_through_hood`.
-        if *tool == Tool::Go && cfg!(windows) {
+        // hood exempts loopback from `no_proxy` for `go` (on macOS/Windows,
+        // where it uses the loopback bridge) and for `pulumi` (for local gRPC
+        // IPC), so a loopback stand-in cannot be intercepted on `127.0.0.1`.
+        // Linux and macOS work around this with go_url()'s `0.0.0.0`; Windows
+        // and the BSDs refuse `0.0.0.0`, so skip those combinations here.
+        if (*tool == Tool::Go && cfg!(windows))
+            || (*tool == Tool::Pulumi && !cfg!(any(target_os = "linux", target_os = "macos")))
+        {
             continue;
         }
-        let origin_url = if *tool == Tool::Go && cfg!(target_os = "macos") {
+        let origin_url = if (*tool == Tool::Go && cfg!(target_os = "macos"))
+            || (*tool == Tool::Pulumi && cfg!(any(target_os = "linux", target_os = "macos")))
+        {
             origin.go_url()
         } else {
             origin.url()

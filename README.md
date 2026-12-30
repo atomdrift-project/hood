@@ -49,8 +49,9 @@ On Unix, root can remove another account's wrappers with `hood uninstall --user 
 | JavaScript | `npm`, `npx`, `pnpm`, `pnpx`, `yarn`, `bun`, `bunx`, `rush`, `rushx` |
 | Python | `pip`, `pip3`, `pipx`, `uv`, `uvx`, `poetry`, `pdm` |
 | Go, Rust, and Zig | `go`, `cargo`, `zig` |
+| Infrastructure as Code | `ansible-galaxy`, `terraform`, `tofu`, `pulumi` |
 
-Only fetches are inspected; `npm test` and `cargo build` run untouched. npm, pnpm, Yarn, and Bun installs skip lifecycle scripts unless you opt in.
+Only fetches are inspected; `npm test` and `cargo build` run untouched. npm, pnpm, Yarn, and Bun installs skip lifecycle scripts unless you opt in. On macOS and Windows, `terraform`, `tofu`, and `pulumi` require a Go 1.27+ build; older builds run unscanned.
 
 In CI, prefix the command (`hood npm ci`), or wrap any proxy-aware tool with `hood exec -- <command>`. Use `hood rules` to inspect or update rules, and `hood check` to scan a script from stdin.
 

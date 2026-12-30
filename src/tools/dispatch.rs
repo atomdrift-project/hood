@@ -815,4 +815,70 @@ mod tests {
         let _v = intercept_args(dispatch(Tool::Apk, vec![os("add"), os("curl")], false));
         let _v = passthrough_args(dispatch(Tool::Apk, vec![os("info")], false));
     }
+
+    #[test]
+    fn iac_tools_intercept_fetches_and_pass_through_local_commands() {
+        use Expect::{Local, Proxied};
+        for (line, want) in [
+            ("collection install community.general", Proxied),
+            ("collection download community.general", Proxied),
+            ("collection verify community.general", Proxied),
+            ("role install geerlingguy.docker", Proxied),
+            ("install -r requirements.yml", Proxied),
+            ("collection list", Local),
+            ("collection build", Local),
+            ("role init myrole", Local),
+            ("--version", Local),
+            ("", Local),
+        ] {
+            assert_eq!(
+                expect(Tool::AnsibleGalaxy, line),
+                want,
+                "ansible-galaxy {line}"
+            );
+        }
+
+        for tool in [Tool::Terraform, Tool::Tofu] {
+            for (line, want) in [
+                ("init", Proxied),
+                ("-chdir=infra init -upgrade", Proxied),
+                ("get -update", Proxied),
+                ("providers mirror ./mirror", Proxied),
+                ("providers lock -platform=linux_amd64", Proxied),
+                ("plan", Local),
+                ("apply -auto-approve", Local),
+                ("destroy", Local),
+                ("validate", Local),
+                ("fmt -check", Local),
+                ("state list", Local),
+                ("version", Local),
+                ("", Local),
+            ] {
+                assert_eq!(expect(tool, line), want, "{tool} {line}");
+            }
+        }
+
+        for (line, want) in [
+            ("install", Proxied),
+            ("new aws-typescript", Proxied),
+            ("plugin install resource aws 6.0.0", Proxied),
+            ("package add terraform-provider", Proxied),
+            ("up --yes", Proxied),
+            ("update", Proxied),
+            ("preview", Proxied),
+            ("refresh", Proxied),
+            ("destroy", Proxied),
+            ("import aws:s3/bucket:Bucket mybucket id", Proxied),
+            ("convert --from terraform", Proxied),
+            ("watch", Proxied),
+            ("version", Local),
+            ("about", Local),
+            ("config get aws:region", Local),
+            ("stack ls", Local),
+            ("whoami", Local),
+            ("", Local),
+        ] {
+            assert_eq!(expect(Tool::Pulumi, line), want, "pulumi {line}");
+        }
+    }
 }

@@ -128,7 +128,7 @@ jobs:
             zig: aarch64-macos
             zig-sha256: b607e9b9234790a008116ae5bdb71c6243b84b9fb42a53a9e70fde41c06c536a
     env:
-      HOOD_REQUIRE_TOOL_INTEGRATION: curl,wget,brew,npm,npx,pnpm,pnpx,yarn,rush,rushx,bun,bunx,pip,pip3,pipx,uv,uvx,poetry,pdm,go,cargo,zig,rpm
+      HOOD_REQUIRE_TOOL_INTEGRATION: curl,wget,brew,npm,npx,pnpm,pnpx,yarn,rush,rushx,bun,bunx,pip,pip3,pipx,uv,uvx,poetry,pdm,go,cargo,zig,rpm,ansible-galaxy,terraform,tofu,pulumi
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -146,6 +146,7 @@ jobs:
           pipx install 'pdm[locked]==2.26.9'
           pipx install uv==0.12.3
           pipx install poetry==2.5.1
+          pipx install ansible-core==2.22.1
           curl -fsSLo "$RUNNER_TEMP/zig.tar.xz" "https://ziglang.org/download/0.17.0/$ZIG.tar.xz"
           echo "$ZIG_SHA256  $RUNNER_TEMP/zig.tar.xz" | shasum -a 256 --check --strict
           tar -xJf "$RUNNER_TEMP/zig.tar.xz" -C "$RUNNER_TEMP"
@@ -158,10 +159,11 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends rpm
           echo /home/linuxbrew/.linuxbrew/bin >> "$GITHUB_PATH"
+          /home/linuxbrew/.linuxbrew/bin/brew install opentofu pulumi hashicorp/tap/terraform
       - name: Install macOS integration tools
         if: runner.os == 'macOS'
         # The macOS image keeps Go only in the setup-go tool cache, off PATH.
-        run: brew install rpm go
+        run: brew install rpm go opentofu pulumi hashicorp/tap/terraform
       - name: Verify tool inventory
         run: |
           for tool in $(echo "$HOOD_REQUIRE_TOOL_INTEGRATION" | tr ',' ' '); do

@@ -35,6 +35,7 @@ mod contract;
 mod debian;
 mod download;
 mod freebsd;
+mod iac;
 mod ips;
 mod node;
 mod python;
@@ -349,11 +350,20 @@ impl TestOrigin {
         let root_key = KeyPair::generate()?;
         let mut root = CertificateParams::default();
         root.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+        root.use_authority_key_identifier_extension = true;
+        root.key_usages = vec![
+            rcgen::KeyUsagePurpose::KeyCertSign,
+            rcgen::KeyUsagePurpose::CrlSign,
+            rcgen::KeyUsagePurpose::DigitalSignature,
+        ];
         root.distinguished_name
             .push(rcgen::DnType::CommonName, "hood tool-test origin root");
         let root_cert = root.self_signed(&root_key)?;
         let leaf_key = KeyPair::generate()?;
         let mut leaf = CertificateParams::default();
+        leaf.use_authority_key_identifier_extension = true;
+        leaf.key_usages = vec![rcgen::KeyUsagePurpose::DigitalSignature];
+        leaf.extended_key_usages = vec![rcgen::ExtendedKeyUsagePurpose::ServerAuth];
         leaf.subject_alt_names = vec![rcgen::SanType::IpAddress([127, 0, 0, 1].into())];
         let leaf_cert = leaf.signed_by(&leaf_key, &Issuer::new(root, root_key))?;
         let config = rustls::ServerConfig::builder_with_provider(Arc::new(
@@ -1139,6 +1149,7 @@ fn every_supported_command_is_tested_and_required_in_ci() {
         debian::TOOLS,
         download::TOOLS,
         freebsd::TOOLS,
+        iac::TOOLS,
         node::TOOLS,
         python::TOOLS,
         rpm::TOOLS,

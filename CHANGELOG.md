@@ -2,6 +2,20 @@
 
 All notable changes to hood. Versions follow [semantic versioning](https://semver.org/spec/v2.0.0.html).
 
+## 1.4.0 (2026-12-29)
+
+### Features
+
+- `ansible-galaxy` collection and role installs are now inspected before malicious Python plugins ever land on your controller.
+- `terraform` and OpenTofu provider and module fetches are now scanned while leaving plan and apply cloud traffic untouched.
+- `pulumi` plugin, package, and stack runs are now protected, exempting loopback so local gRPC IPC never breaks.
+
+### Fixes
+
+- Ephemeral proxy certificates now include Authority Key Identifiers, stopping Python 3.13+ strict `ssl` validation from rejecting hood.
+- Go 1.27+ binaries targeting older Go releases now honor `SSL_CERT_FILE` on macOS and Windows via GODEBUG.
+- Older Go IaC binaries on macOS and Windows now warn and run unscanned instead of failing `x509` handshakes.
+
 ## 1.3.0 (2026-12-27)
 
 ### Features

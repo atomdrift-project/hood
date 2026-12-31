@@ -77,13 +77,18 @@ const MAX_SLOWDOWN: u32 = 2;
 /// Hood's fixed cost is about 9 ms, most of it loading its own binary; for a
 /// command that finishes in a few milliseconds a ratio would measure process
 /// startup rather than interception.
-#[cfg(not(any(target_os = "linux", windows)))]
+#[cfg(not(any(target_os = "linux", target_os = "openbsd", windows)))]
 const TIMING_FLOOR: Duration = Duration::from_millis(20);
 
-/// On Linux, the fixed process and proxy cost can exceed 20 ms on CI, even
+/// On Linux, the fixed process and proxy cost can exceed 25 ms on CI, even
 /// after warming the binary (e.g. with pacman's external download helper).
 #[cfg(target_os = "linux")]
-const TIMING_FLOOR: Duration = Duration::from_millis(25);
+const TIMING_FLOOR: Duration = Duration::from_millis(35);
+
+/// OpenBSD runs in a QEMU VM in CI where hood's process and proxy startup adds
+/// ~60 ms of fixed overhead even on a fast curl invocation.
+#[cfg(target_os = "openbsd")]
+const TIMING_FLOOR: Duration = Duration::from_millis(75);
 
 /// Windows launches processes far more slowly: `hood --version` alone takes
 /// 30-36 ms and `go version` 45-90 ms, so hood's fixed cost is about 40 ms.

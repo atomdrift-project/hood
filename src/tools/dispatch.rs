@@ -810,6 +810,14 @@ mod tests {
     #[test]
     fn pkg_and_apk_install_intercepted() {
         let _v = intercept_args(dispatch(Tool::Pkg, vec![os("install"), os("curl")], false));
+        let _v = intercept_args(dispatch(Tool::Pkg, vec![os("update")], false));
+        #[cfg(target_os = "illumos")]
+        let _v = intercept_args(dispatch(
+            Tool::Pkg,
+            vec![os("exact-install"), os("curl")],
+            false,
+        ));
+        #[cfg(not(target_os = "illumos"))]
         let _v = intercept_args(dispatch(Tool::Pkg, vec![os("upgrade")], false));
         let _v = passthrough_args(dispatch(Tool::Pkg, vec![os("info")], false));
         let _v = intercept_args(dispatch(Tool::Apk, vec![os("add"), os("curl")], false));

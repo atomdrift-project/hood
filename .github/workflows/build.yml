@@ -703,10 +703,14 @@ jobs:
           if-no-files-found: error
           retention-days: 14
 
-  # Build and exercise NetBSD in CI. Releases can request this target explicitly.
+  # NetBSD is a diagnostic target until wasmtime adds NetBSD signal-handler
+  # support: wasmtime 48 (via cleave -> yara-x) hits
+  # `compile_error!("unsupported platform")` in `vm/sys/unix/signals.rs`.
+  # Keep the job available for an explicit target probe, matching cleave and
+  # DragonFlyBSD below.
   netbsd:
     name: x86_64-unknown-netbsd
-    if: ${{ (inputs.wave == '' && inputs.target == '') || (inputs.wave == 'slow' && inputs.target == 'x86_64-unknown-netbsd') }}
+    if: ${{ (inputs.wave == '' || inputs.wave == 'slow') && (inputs.target == 'x86_64-unknown-netbsd') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 150
     permissions:

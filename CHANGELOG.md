@@ -2,6 +2,14 @@
 
 All notable changes to hood. Versions follow [semantic versioning](https://semver.org/spec/v2.0.0.html).
 
+## 1.4.1 (2027-01-01)
+
+### Fixes
+
+- PowerShell in packages is now recognized under any filename, and `-EncodedCommand` is decoded however it is abbreviated or capitalized.
+- JARs inside encrypted or nested archives are now judged together with their contents, not as strangers.
+- The analysis cache now stays under its size cap; eviction used to lose the race, once by a full terabyte.
+
 ## 1.4.0 (2026-12-29)
 
 ### Features

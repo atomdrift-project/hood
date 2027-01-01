@@ -6,8 +6,8 @@ use anyhow::{Context, Result, bail};
 use tokio::process::Command;
 
 use crate::{
-    Invocation, Payload, RUN_TIMEOUT, TIMING, TOOL_MARKER, TestOrigin, ToolHarness, find_file,
-    skip, tar_gz, tool_binary,
+    Beamline, Invocation, Payload, RUN_TIMEOUT, TIMING, TOOL_MARKER, TestOrigin, ToolHarness,
+    find_file, sha256_hex, skip, tar_gz, tool_binary,
 };
 
 pub(crate) const TOOLS: &[&str] = &["ansible-galaxy", "terraform", "tofu", "pulumi"];
@@ -176,32 +176,34 @@ async fn terraform_inits_module(tool: &str) -> Result<()> {
     };
 
     // On macOS and Windows, binaries compiled with Go < 1.27 ignore
-    // `SSL_CERT_FILE`, so hood warns and runs them unscanned rather than
-    // breaking every HTTPS registry request. Verify that graceful fallback
-    // when the installed binary predates Go 1.27.
+    // `SSL_CERT_FILE`, so rather than break every HTTPS registry request, hood
+    // scans what they installed. Verify that when the installed binary predates
+    // Go 1.27.
+    let shims = hood::install::shim_dir().ok();
     if hood::tools::Tool::from_name(tool)
-        .and_then(|t| t.binary_unscanned_reason(None))
+        .and_then(|t| t.unscanned_here(&[], shims.as_deref()))
         .is_some()
     {
-        let dir = harness.dir(&format!("{tool}-unscanned"));
-        fs::create_dir_all(&dir)?;
-        let invocation = prepare(&dir)?;
-        let (output, _) = harness.hood(tool, &invocation, &harness.no_assets).await?;
-        assert!(
-            output.status.success(),
-            "hood+{tool} unscanned fallback failed\nstdout:\n{}\nstderr:\n{}",
-            output.stdout,
-            output.stderr,
-        );
-        assert!(
-            output.stderr.contains("downloads are not scanned:"),
-            "hood+{tool} did not warn about running unscanned:\n{}",
-            output.stderr,
-        );
-        assert!(
-            extracted_ok(&dir),
-            "{tool} unscanned fallback did not extract fixture module",
-        );
+        let hostile = Some(sha256_hex(module_tf.as_bytes()));
+        for (label, rated, status) in [("benign", None, 0), ("hostile", hostile, 77)] {
+            harness.beamline.set(Beamline::Assesses, rated);
+            let dir = harness.dir(&format!("{tool}-{label}"));
+            fs::create_dir_all(&dir)?;
+            let invocation = prepare(&dir)?;
+            let (output, _) = harness.hood(tool, &invocation, &harness.no_assets).await?;
+            let stderr = &output.stderr;
+            assert_eq!(output.status.code(), Some(status), "{label}: {stderr}");
+            assert!(
+                stderr.contains("hood: scanning what was installed in"),
+                "{label}: {stderr}"
+            );
+            assert_eq!(extracted_ok(&dir), status == 0, "{label}: {stderr}");
+            assert_eq!(
+                stderr.contains("hood: removed the providers and modules in"),
+                status != 0,
+                "{label}: {stderr}"
+            );
+        }
         return Ok(());
     }
 

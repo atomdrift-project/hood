@@ -1209,7 +1209,7 @@ fn scan_file_job(
 }
 
 /// The SHA-256 and length of the regular file at `path`. Blocking.
-fn hash_file(path: &Path) -> Result<([u8; 32], u64)> {
+pub(crate) fn hash_file(path: &Path) -> Result<([u8; 32], u64)> {
     use sha2::{Digest, Sha256};
     // Before opening it: opening a FIFO waits for a writer.
     if !std::fs::metadata(path)?.is_file() {

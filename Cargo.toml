@@ -1,6 +1,6 @@
 [package]
 name = "hood"
-version = "1.4.1"
+version = "1.5.0"
 edition = "2024"
 rust-version = "1.97"
 authors = ["The Atomdrift Project"]
@@ -85,6 +85,8 @@ rustls = { version = "0.23", default-features = false, features = ["std", "aws_l
 same-file = "1"
 rustls-native-certs = "0.8"
 sha2 = "0.11"
+# Presents what git fetched as the archive cleave reads. Already in the graph via cleave.
+tar = "0.4"
 tempfile = "3"
 # stderr's width, for panel rules. Already in the graph via cleave.
 terminal_size = "0.4"
@@ -113,7 +115,6 @@ tikv-jemallocator = "0.7"
 burton = { git = "https://github.com/atomdrift-project/burton.git" }
 # Lets the gate tests load those bundles from a tempdir.
 scan = { package = "atomdrift-scan", git = "https://github.com/atomdrift-project/scan.git", features = ["test-support"] }
-tar = "0.4"
 tokio = { version = "1", features = ["test-util", "macros"] }
 zip = { version = "9.10", default-features = false }
 

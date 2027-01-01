@@ -40,7 +40,7 @@ On Unix, root can remove another account's wrappers with `hood uninstall --user 
 
 | Ecosystem | Commands |
 | --- | --- |
-| Download tools | `curl`, `wget` |
+| Download tools | `curl`, `wget`, `git` |
 | Linux packages and source builds | `apt`, `apt-get`, `pacman`, `yay`, `paru`, `makepkg`, `dnf`, `yum`, `rpm`, `apk`, `zypper` |
 | FreeBSD packages | `pkg` |
 | OpenBSD and NetBSD packages | `pkg_add` |
@@ -51,7 +51,7 @@ On Unix, root can remove another account's wrappers with `hood uninstall --user 
 | Go, Rust, and Zig | `go`, `cargo`, `zig` |
 | Infrastructure as Code | `ansible-galaxy`, `terraform`, `tofu`, `pulumi` |
 
-Only fetches are inspected; `npm test` and `cargo build` run untouched. npm, pnpm, Yarn, and Bun installs skip lifecycle scripts unless you opt in. On macOS and Windows, `terraform`, `tofu`, and `pulumi` require a Go 1.27+ build; older builds run unscanned.
+Only fetches are inspected; `npm test` and `cargo build` run untouched. npm, pnpm, Yarn, and Bun installs skip lifecycle scripts unless you opt in. On macOS and Windows, downloads by `terraform`, `tofu`, and `pulumi` can only be inspected in a Go 1.27+ build. With an older `terraform` or `tofu`, Hood instead scans what `init` or `get` installed, and removes it if anything is blocked; an older `pulumi` runs unscanned.
 
 In CI, prefix the command (`hood npm ci`), or wrap any proxy-aware tool with `hood exec -- <command>`. Use `hood rules` to inspect or update rules, and `hood check` to scan a script from stdin.
 
@@ -63,6 +63,8 @@ Root shell setup covers `pacman`, `dnf`, `yum`, remote downloads made by `rpm`, 
 
 Direct commands such as `sudo pacman` may resolve the package manager through sudo's `secure_path`. To scan those downloads explicitly, run `sudo /usr/local/bin/hood pacman -Syu`, or use the equivalent `doas` command with a root-owned Hood binary.
 
+- **Git.** `hood` scans the files a `clone`, `fetch`, `pull`, `submodule`, or `lfs` command checks out over HTTP(S). Submodules are scanned at the commit they are pinned to. It does not see SSH remotes, git aliases, or older commits checked out later, and it warns about servers that only offer git's old HTTP protocol. If you configured git with its own proxy or certificates, downloads run unscanned, with a notice.
+- **Homebrew.** Hood scans the files of third-party taps before `brew` loads them. Formulae that fetch their source with git are not scanned, and Hood says so when that happens.
 - **Debian and Ubuntu.** `hood install --apt` checks packages before installation, including unattended upgrades. `hood uninstall --apt` removes the system hook. To skip a check once, run `HOOD_BYPASS=3 apt install <package>` from a root shell.
 - **Arch Linux.** Hood supplies a temporary pacman config that lets pacman 7's download user reach the proxy. A custom `XferCommand` takes precedence, and `--sysroot` uses the guest's config. Install wrappers for `yay`, `paru`, and `makepkg` under your regular account.
 - **openSUSE.** Hood supplies a temporary repository configuration for HTTP and HTTPS downloads and uses `openssl` to prepare the proxy CA for libzypp. Service refreshes use Zypper's live configuration and run unscanned.
@@ -80,7 +82,6 @@ Set `HOOD_LOCAL=1` to skip OpenHash entirely.
 
 Tools we'd like to integrate with but still haven't found the ideal UX for are:
 
-- git
 - VSCode
 - JetBrains
 - vim

@@ -44,6 +44,7 @@ pub fn dispatch(tool: Tool, args: Vec<OsString>, scripts_chosen: bool) -> Dispat
             }
         }
         Fetch::Go => go_fetches(&args),
+        Fetch::Git => super::git::fetches(&args) && !super::git::behind_hood(),
         Fetch::Pacman => pacman_fetches(&args),
         Fetch::AurHelper => aur_helper_fetches(&args),
         Fetch::Makepkg => makepkg_fetches(&args),

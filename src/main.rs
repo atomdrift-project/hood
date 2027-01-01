@@ -1,9 +1,10 @@
 //! `hood` — run a command behind a short-lived HTTPS-intercepting proxy that
 //! scans every downloaded payload before it reaches the tool.
 
+use std::collections::BTreeSet;
 use std::ffi::OsString;
 use std::io::{Read, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -16,8 +17,8 @@ use hood::scanner::{
     Anticipated, AtomScanner, Disclosure, ScanPolicy, ScanRequest, ScanStats, Scanner, Verdict,
 };
 use hood::tools::{
-    Dispatch, PreparedChildEnv, Program, Tool, dispatch, prepare_child_env, resolve_real_binary,
-    run_tool,
+    Dispatch, PreparedChildEnv, Program, Tool, brew, dispatch, prepare_child_env,
+    resolve_real_binary, run_tool, terraform,
 };
 use sha2::{Digest, Sha256};
 
@@ -255,6 +256,11 @@ fn hood_main() -> u8 {
     // CI supplies a sign-in as `HOOD_TOKEN`, hood's own variable.
     cleave::feed::set_token_env("HOOD_TOKEN");
     let argv: Vec<OsString> = std::env::args_os().collect();
+    #[cfg(unix)]
+    if let Some(error) = exec_local_git(&argv) {
+        eprintln!("hood: run git: {error}");
+        return EX_SOFTWARE;
+    }
     let cli = Cli::command()
         .after_help(format!("Tools: {}", tool_names()))
         .get_matches_from(rewrite_argv_for_shim(argv));
@@ -298,6 +304,24 @@ fn hood_main() -> u8 {
     // turned out not to need it must not hold up the exit.
     rt.shutdown_background();
     code
+}
+
+/// Become the real git when called as its shim for a command that fetches
+/// nothing. Prompts, editors and build tools run git many times over, so this
+/// comes before everything else hood does to start. Returns only on failure.
+#[cfg(unix)]
+fn exec_local_git(command_line: &[OsString]) -> Option<std::io::Error> {
+    use std::os::unix::process::CommandExt as _;
+    let (called_as, args) = command_line.split_first()?;
+    if Path::new(called_as).file_name()? != Tool::Git.name() {
+        return None;
+    }
+    let Dispatch::Passthrough(args) = dispatch(Tool::Git, args.to_vec(), true) else {
+        return None;
+    };
+    let shim_dir = hood::install::shim_dir().ok();
+    let git = resolve_real_binary(Tool::Git.name(), shim_dir.as_deref())?;
+    Some(std::process::Command::new(git).args(args).exec())
 }
 
 /// If `argv[0]` is a known tool shim, prepend `hood` and the canonical tool
@@ -349,6 +373,7 @@ async fn run(command: Command, verbose: bool) -> Result<i32> {
         Action::Scan(args) => return scan_files(args, verbose).await,
     };
     let shim_dir = hood::install::shim_dir().ok();
+    let shim_dir = shim_dir.as_deref();
     let invocation = format_invocation(&program, &initial_args);
 
     // Pass-through: skip proxy startup entirely for `npm test`, `cargo build`,
@@ -359,36 +384,30 @@ async fn run(command: Command, verbose: bool) -> Result<i32> {
     };
     let child_args = match dispatched {
         Dispatch::Passthrough(child_args) => {
-            return run_tool(&program, child_args, None, shim_dir.as_deref()).await;
+            return run_tool(&program, child_args, None, shim_dir).await;
         }
         Dispatch::Unscanned(child_args, reason) => {
             let name = program.tool().map_or("this command", Tool::name);
             eprintln!("hood: {name} downloads are not scanned: {reason}");
-            return run_tool(&program, child_args, None, shim_dir.as_deref()).await;
+            return run_tool(&program, child_args, None, shim_dir).await;
         }
         Dispatch::Intercept(child_args) => child_args,
     };
 
     if let Some(tool) = program.tool()
-        && let Some(reason) = tool.binary_unscanned_reason(shim_dir.as_deref())
+        && let Some(reason) = tool.unscanned_here(&child_args, shim_dir)
     {
-        eprintln!("hood: {} downloads are not scanned: {reason}", tool.name());
-        return run_tool(&program, child_args, None, shim_dir.as_deref()).await;
+        return run_unproxied(&program, child_args, &reason, verbose, shim_dir).await;
     }
 
     let policy = resolve_policy();
     // Go reads SSL_CERT_FILE only on Unix systems other than macOS; macOS and
     // Windows consult the system store alone, so they get the loopback bridge.
     let go_bridge = cfg!(any(target_os = "macos", windows)) && program.tool() == Some(Tool::Go);
-    // Zig cannot trust hood's CA on any platform; see `Tool::Zig`.
-    let zig_clients = program.tool() == Some(Tool::Zig);
-    // brew's curl gives up on a held download, and its git cannot trust
-    // hood's CA at all; see `Config::with_brew_clients`.
-    let brew_clients = program.tool() == Some(Tool::Brew);
 
     let setup_result = async {
         let go_bridge = if go_bridge {
-            let go = resolve_real_binary("go", shim_dir.as_deref())
+            let go = resolve_real_binary("go", shim_dir)
                 .context("no real `go` found on PATH (only the hood shim)")?;
             Some(
                 GoBridge::query(&go)
@@ -403,8 +422,7 @@ async fn run(command: Command, verbose: bool) -> Result<i32> {
             invocation.clone(),
             go_bridge,
             program.scan_limit(),
-            zig_clients,
-            brew_clients,
+            program.tool(),
             verbose,
         )
         .await
@@ -416,22 +434,25 @@ async fn run(command: Command, verbose: bool) -> Result<i32> {
     // the scanner being down makes that impossible, so an infrastructure
     // failure fails closed like Strict rather than silently downgrading to
     // "download everything unscanned."
-    let proxy_setup = match setup_result {
+    let mut proxy_setup = match setup_result {
         Ok(setup) => setup,
         Err(e) if matches!(policy, ScanPolicy::Bypass) => {
             hood::output::emit_failsafe(&invocation, policy, &format!("{e:#}"));
-            return run_tool(&program, child_args, None, shim_dir.as_deref()).await;
+            return run_tool(&program, child_args, None, shim_dir).await;
         }
         Err(e) => return Err(e),
     };
 
-    let exit_code = run_tool(
-        &program,
-        child_args,
-        Some(&proxy_setup.env),
-        shim_dir.as_deref(),
-    )
-    .await?;
+    if program.tool() == Some(Tool::Git) {
+        let commits = hood::tools::git::submodule_commits(&child_args, shim_dir);
+        proxy_setup.handle.pin_submodules(commits);
+    }
+
+    let exit_code = if program.tool() == Some(Tool::Brew) {
+        run_brew(&program, child_args, &mut proxy_setup, shim_dir).await?
+    } else {
+        run_tool(&program, child_args, Some(&proxy_setup.env), shim_dir).await?
+    };
     proxy_setup.handle.stop().await;
     if let Some(stats) = &proxy_setup.stats {
         hood::output::emit_scan_summary(stats.snapshot());
@@ -443,6 +464,7 @@ async fn run(command: Command, verbose: bool) -> Result<i32> {
 struct ProxySetup {
     handle: hood::proxy::Handle,
     env: PreparedChildEnv,
+    scanner: Arc<AtomScanner>,
     stats: Option<Arc<ScanStats>>,
 }
 
@@ -453,26 +475,21 @@ async fn setup_proxy(
     invocation: String,
     go_bridge: Option<GoBridge>,
     scan_limit: Option<u64>,
-    zig_clients: bool,
-    brew_clients: bool,
+    tool: Option<Tool>,
     show_passes: bool,
 ) -> Result<ProxySetup> {
     let stats = show_passes.then(|| Arc::new(ScanStats::default()));
-    let scanner = {
-        let stats = stats.clone();
-        tokio::task::spawn_blocking(move || {
-            // Network and disk: fetch what local analysis lacks up front.
-            hood::scanner::prepare();
-            AtomScanner::new(policy, Some(invocation), stats)
-        })
-        .await
-        .context("build scanner task")?
-    };
+    let scanner = build_scanner(policy, Some(invocation), stats.clone()).await?;
     let config = Config::default()
         .with_scan_limit(scan_limit)?
-        .with_zig_clients(zig_clients)
-        .with_brew_clients(brew_clients);
-    let proxy = Proxy::new(Arc::new(scanner), config).context("build proxy")?;
+        // Zig cannot trust hood's CA on any platform; see `Tool::Zig`.
+        .with_zig_clients(tool == Some(Tool::Zig))
+        .with_git_clients(tool == Some(Tool::Git))
+        // brew's curl gives up on a held download, and its git cannot trust
+        // hood's CA at all; see `Config::with_brew_clients`.
+        .with_brew_clients(tool == Some(Tool::Brew));
+    let scanner = Arc::new(scanner);
+    let proxy = Proxy::new(Arc::clone(&scanner) as _, config).context("build proxy")?;
     let ca_pem = proxy.ca_pem().to_owned();
     let go_bridge_token = proxy.go_bridge_token().to_owned();
     let handle = proxy.spawn().await.context("start proxy")?;
@@ -487,7 +504,196 @@ async fn setup_proxy(
     if let Some(go_bridge) = go_bridge {
         env.set_go_bridge(go_bridge.child_env(handle.addr, &go_bridge_token));
     }
-    Ok(ProxySetup { handle, env, stats })
+    Ok(ProxySetup {
+        handle,
+        env,
+        scanner,
+        stats,
+    })
+}
+
+/// Build a scanner, off the async threads: it may fetch what local analysis
+/// lacks, and reads much of it from disk.
+async fn build_scanner(
+    policy: ScanPolicy,
+    invocation: Option<String>,
+    stats: Option<Arc<ScanStats>>,
+) -> Result<AtomScanner> {
+    tokio::task::spawn_blocking(move || {
+        hood::scanner::prepare();
+        AtomScanner::new(policy, invocation, stats)
+    })
+    .await
+    .context("build scanner task")
+}
+
+/// Exit codes from here up are a child ended by a signal, 128 and its number.
+const EX_SIGNALLED: i32 = 128;
+
+/// Run brew, with its third-party taps checked before it loads them.
+///
+/// brew adds and updates taps in the course of other commands, over a git
+/// connection hood cannot inspect, then runs the Ruby they hold. So hood has
+/// brew do that first: `brew tap`, for a tap already there, only updates what
+/// is due, and brew runs nothing from a new tap until a package in it is
+/// named. What is checked is then exactly what the command loads.
+///
+/// Taps that a command still fetches by itself, which for `brew tap` and
+/// `brew update` is the point, are checked once it is done.
+async fn run_brew(
+    program: &Program,
+    args: Vec<OsString>,
+    proxy: &mut ProxySetup,
+    shim_dir: Option<&Path>,
+) -> Result<i32> {
+    let binary = resolve_real_binary("brew", shim_dir)
+        .context("no real `brew` found on PATH (only the hood shim)")?;
+    let verb = args
+        .iter()
+        .filter_map(|arg| arg.to_str())
+        .find(|arg| !arg.starts_with('-'))
+        .unwrap_or_default();
+    let fetches_taps = matches!(verb, "tap" | "update" | "up");
+
+    if !fetches_taps {
+        let installed = brew::third_party_taps(&binary).await?;
+        let is_installed = |name: &String| installed.iter().any(|tap| tap.name == *name);
+        // The commands before which brew updates its taps. Only `install` also
+        // adds one; the others leave that to the user, and so does hood.
+        let updates = matches!(verb, "install" | "upgrade" | "bundle");
+        let mut taps = brew::named_taps(&args);
+        taps.retain(|name| verb == "install" || (updates && is_installed(name)));
+        if !taps.is_empty() && std::env::var_os("HOMEBREW_AUTO_UPDATE_SECS").is_none() {
+            // What brew itself does for a package named with its tap.
+            proxy.env.set("HOMEBREW_AUTO_UPDATE_SECS", "300");
+        }
+        // Any tap serves to have brew update them all. Without one there is
+        // nothing to check.
+        if taps.is_empty() && updates {
+            taps.extend(installed.first().map(|tap| tap.name.clone()));
+        }
+        for tap in &taps {
+            let args = vec![OsString::from("tap"), OsString::from(tap)];
+            let code = run_tool(program, args, Some(&proxy.env), shim_dir).await?;
+            // brew has said why. An update that fails is no reason to stop.
+            if code >= EX_SIGNALLED || (code != 0 && !is_installed(tap)) {
+                return Ok(code);
+            }
+        }
+        if !taps.is_empty() {
+            // Not again once they are checked.
+            proxy.env.set("HOMEBREW_AUTO_UPDATE_CHECKED", "1");
+        }
+        if let Some(code) = check_taps(&binary, &proxy.scanner).await? {
+            return Ok(code);
+        }
+        // Only what the command itself fetches is left to answer for.
+        let _: bool = proxy.handle.take_git_tunnelled();
+    }
+
+    let code = run_tool(program, args, Some(&proxy.env), shim_dir).await?;
+    if code >= EX_SIGNALLED || !proxy.handle.take_git_tunnelled() {
+        return Ok(code);
+    }
+    if !fetches_taps {
+        eprintln!("hood: brew also fetched with git; only its taps are scanned");
+    }
+    Ok(check_taps(&binary, &proxy.scanner).await?.unwrap_or(code))
+}
+
+/// Judge every file in brew's third-party taps. Returns the status to exit
+/// with if any is blocked, or the check is interrupted.
+///
+/// A file that cannot be judged is reported and let through, like a download.
+async fn check_taps(brew: &Path, scanner: &AtomScanner) -> Result<Option<i32>> {
+    let mut files = Vec::new();
+    for tap in brew::third_party_taps(brew).await? {
+        match brew::files(&tap) {
+            Ok(found) => files.extend(found.into_iter().map(|file| (tap.name.clone(), file))),
+            Err(error) => hood::output::emit_unchecked(&tap.path, &error.to_string()),
+        }
+    }
+    tracing::debug!(files = files.len(), "checking Homebrew taps");
+    let Some(blocked) = blocked_among(files, scanner).await else {
+        return Ok(Some(EX_SIGNALLED + 2));
+    };
+    for tap in &blocked {
+        eprintln!("hood: Homebrew tap {tap} holds a blocked file; to remove it: brew untap {tap}");
+    }
+    Ok((!blocked.is_empty()).then(|| i32::from(EX_BLOCKED)))
+}
+
+/// Judge files already on disk, each named with what it belongs to. Returns
+/// whatever holds a blocked one, or `None` if interrupted.
+///
+/// A file that cannot be judged is reported and let through, like a download.
+async fn blocked_among(
+    files: Vec<(String, PathBuf)>,
+    scanner: &AtomScanner,
+) -> Option<BTreeSet<String>> {
+    let mut verdicts = futures_util::stream::iter(files)
+        .map(|(owner, file)| async move { (scanner.scan_path(&file).await, owner, file) })
+        .buffer_unordered(SCAN_JOBS);
+    let mut blocked = BTreeSet::new();
+    loop {
+        tokio::select! {
+            // Waiting for the tool has replaced the signal's default action.
+            _ = tokio::signal::ctrl_c() => return None,
+            next = verdicts.next() => match next {
+                Some((Ok(Verdict::Allow), ..)) => {}
+                Some((Ok(Verdict::Block(_)), owner, _)) => {
+                    blocked.insert(owner);
+                }
+                Some((Err(error), _, file)) => {
+                    hood::output::emit_unchecked(&file, &format!("{error:#}"));
+                }
+                None => return Some(blocked),
+            }
+        }
+    }
+}
+
+/// Run a tool whose downloads hood cannot inspect, for the `reason` given. What
+/// Terraform or `OpenTofu` installs is judged afterwards, whether or not the
+/// command succeeded; see [`terraform`].
+async fn run_unproxied(
+    program: &Program,
+    args: Vec<OsString>,
+    reason: &str,
+    verbose: bool,
+    shim_dir: Option<&Path>,
+) -> Result<i32> {
+    let data = match program.tool() {
+        Some(Tool::Terraform | Tool::Tofu) => terraform::data_dir(&args),
+        _ => None,
+    };
+    let name = program.tool().map_or("this command", Tool::name);
+    let Some(data) = data else {
+        eprintln!("hood: {name} downloads are not scanned: {reason}");
+        return run_tool(program, args, None, shim_dir).await;
+    };
+    tracing::debug!(reason, "scanning what {name} installs, not its downloads");
+    let code = run_tool(program, args, None, shim_dir).await?;
+    let files = terraform::installed(&data)
+        .with_context(|| format!("list what was installed in {}", data.display()))?;
+    if files.is_empty() {
+        return Ok(code);
+    }
+    eprintln!("hood: scanning what was installed in {}", data.display());
+    let passes = verbose.then(|| Arc::new(ScanStats::default()));
+    let scanner = build_scanner(resolve_policy(), None, passes).await?;
+    let (why, status) = match blocked_among(files, &scanner).await {
+        Some(blocked) if blocked.is_empty() => return Ok(code),
+        Some(_) => ("a file in them is blocked", i32::from(EX_BLOCKED)),
+        None => ("their scan was interrupted", EX_SIGNALLED + 2),
+    };
+    terraform::remove(&data)
+        .with_context(|| format!("{why}, but {} could not be emptied", data.display()))?;
+    eprintln!(
+        "hood: removed the providers and modules in {}: {why}",
+        data.display()
+    );
+    Ok(status)
 }
 
 /// Judge the script on stdin and return `hood check`'s exit status.
@@ -512,12 +718,7 @@ async fn check_script(origin: ScriptOrigin) -> Result<i32> {
         return Ok(0);
     }
     let name = origin.name();
-    let scanner = tokio::task::spawn_blocking(|| {
-        hood::scanner::prepare();
-        AtomScanner::new(resolve_policy(), Some(String::new()), None)
-    })
-    .await
-    .context("build scanner task")?;
+    let scanner = build_scanner(resolve_policy(), Some(String::new()), None).await?;
     let verdict = if body.len() as u64 > SCRIPT_LIMIT {
         scanner.scan_limit(name, SCRIPT_LIMIT, None)
     } else {
@@ -580,13 +781,8 @@ async fn scan_files(args: ScanArgs, verbose: bool) -> Result<i32> {
         return Ok(0);
     }
     let total = files.len();
-    let scanner = tokio::task::spawn_blocking(move || {
-        hood::scanner::prepare();
-        let passes = verbose.then(|| Arc::new(ScanStats::default()));
-        AtomScanner::new(resolve_policy(), None, passes)
-    })
-    .await
-    .context("build scanner task")?;
+    let passes = verbose.then(|| Arc::new(ScanStats::default()));
+    let scanner = build_scanner(resolve_policy(), None, passes).await?;
     let verdicts = futures_util::stream::iter(files)
         .map(|file| {
             let scanner = &scanner;
@@ -759,6 +955,8 @@ fn is_sensitive_name(name: &str) -> bool {
     let name = name.to_ascii_lowercase();
     [
         "authorization",
+        // git's `http.extraHeader`, which carries one.
+        "extraheader",
         "cookie",
         "password",
         "passwd",

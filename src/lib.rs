@@ -4,6 +4,7 @@
 //! - [`proxy`] — HTTP/1.1 forward proxy with transparent CONNECT interception.
 //! - `apt_hook` — the check apt runs on packages that `sudo` keeps from the shims.
 //! - `ca` — ephemeral certificate authority the proxy intercepts TLS with.
+//! - `git_fetch` — unpacks what git fetches over HTTP so it can be scanned.
 //! - [`scanner`] — the [`scanner::Scanner`] trait, and the Bloom, Beamline,
 //!   and local-analysis tiers that decide each download.
 //! - [`go_bridge`] — loopback transport for Go modules and sumdb on macOS and
@@ -18,6 +19,7 @@ pub(crate) mod apt_hook;
 pub(crate) mod beamline;
 pub(crate) mod beamline_cache;
 pub(crate) mod ca;
+pub(crate) mod git_fetch;
 pub mod go_bridge;
 pub mod install;
 pub mod output;

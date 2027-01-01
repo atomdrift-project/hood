@@ -25,6 +25,10 @@
 //!   than a second is kept alive with a trickle of its own first bytes; and
 //!   brew's git, which cannot be handed hood's CA, is tunnelled uninspected.
 //!
+//! - Git fetches (`POST …/git-upload-pack`), by any other client. The answer is
+//!   a pack no scanner can read, so the files in it are unpacked and scanned in
+//!   its place.
+//!
 //! Hop-by-hop headers are stripped on both legs and `Accept-Encoding` is forced
 //! to `identity` on outbound so bodies rarely need decoding. Some origins store
 //! only gzip and send it regardless (`NuGet`'s `registration5-gz-*`). Whatever
@@ -78,11 +82,13 @@ use tokio_util::io::ReaderStream;
 use tokio_util::sync::CancellationToken;
 
 use crate::ca::{Ca, CaResolver};
+use crate::git_fetch::{self, FetchRequest, Fetched};
 use crate::go_bridge;
 use crate::output::ShownUrl;
 use crate::scanner::{
-    Anticipated, BlockReason, Disclosure, DiskScanRequest, ScanRequest, Scanner, Verdict,
+    Anticipated, BlockReason, Disclosure, DiskScanRequest, ScanRequest, Scanner, Verdict, hash_file,
 };
+use crate::tools::resolve_real_binary;
 
 /// The proxy's response body. A [`BoxBody`] so one return type covers three
 /// shapes: a fully-buffered small response ([`full_body`]), an upstream body
@@ -217,6 +223,8 @@ pub struct Config {
     extra_upstream_roots: Vec<rustls::pki_types::CertificateDer<'static>>,
     /// Refuse CONNECT from Zig's HTTP client; accept absolute-form `https://`.
     zig_clients: bool,
+    /// Take git at its word; see [`Config::with_git_clients`].
+    git_clients: bool,
     /// Keep Homebrew's held downloads alive; tunnel its git uninspected.
     brew_clients: bool,
 }
@@ -230,6 +238,7 @@ impl Default for Config {
             bind: ([127, 0, 0, 1], 0).into(),
             extra_upstream_roots: Vec::new(),
             zig_clients: false,
+            git_clients: false,
             brew_clients: false,
         }
     }
@@ -303,6 +312,18 @@ impl Config {
         self
     }
 
+    /// Relay what git servers say besides packs without judging it.
+    ///
+    /// git parses a list of refs; it never runs or saves one. Skipping it
+    /// spares a fetch with nothing new the cost of loading the scanner. Any
+    /// client may claim to be git, and another might run what it is sent, so
+    /// this is enabled only when git is what hood runs.
+    #[must_use]
+    pub const fn with_git_clients(mut self, enabled: bool) -> Self {
+        self.git_clients = enabled;
+        self
+    }
+
     /// Serve Homebrew, whose two clients each need an accommodation.
     ///
     /// brew's curl abandons a download that stays silent for five seconds,
@@ -317,7 +338,8 @@ impl Config {
     ///
     /// brew's git cannot be made to trust hood's CA: brew scrubs every git
     /// setting from its environment. Its CONNECT tunnels are relayed without
-    /// interception, so what git fetches is not inspected.
+    /// interception, so what git fetches is not inspected;
+    /// [`Handle::take_git_tunnelled`] says whether any were.
     ///
     /// Both are chosen by user agent (`Homebrew/…`, `git/…`). Any client may
     /// claim either, which is why this is enabled only when brew is what
@@ -342,8 +364,11 @@ struct Inner {
     /// longer than many child commands run. See [`Inner::upstream_tls`].
     upstream_tls: tokio::sync::OnceCell<Arc<ClientConfig>>,
     go_bridge_token: String,
-    /// Whether this run has yet said that git passes uninspected.
-    git_tunnel_reported: AtomicBool,
+    /// Whether brew's git has fetched anything; see
+    /// [`Handle::take_git_tunnelled`].
+    git_tunnelled: Arc<AtomicBool>,
+    /// See [`Handle::pin_submodules`].
+    git_pins: Arc<git_fetch::Pins>,
     /// Whether this run has yet warned that a client rejects hood's CA.
     ca_rejection_reported: AtomicBool,
     config: Config,
@@ -383,7 +408,8 @@ impl Proxy {
                 ca,
                 upstream_tls: tokio::sync::OnceCell::new(),
                 go_bridge_token,
-                git_tunnel_reported: AtomicBool::new(false),
+                git_tunnelled: Arc::default(),
+                git_pins: Arc::default(),
                 ca_rejection_reported: AtomicBool::new(false),
                 config,
             }),
@@ -424,6 +450,8 @@ impl Proxy {
         });
         Ok(Handle {
             addr,
+            git_tunnelled: Arc::clone(&self.inner.git_tunnelled),
+            git_pins: Arc::clone(&self.inner.git_pins),
             shutdown,
             task: Some(task),
         })
@@ -509,11 +537,29 @@ fn upstream_tls_config(
 pub struct Handle {
     /// Bound address (with the kernel-assigned port resolved).
     pub addr: SocketAddr,
+    git_tunnelled: Arc<AtomicBool>,
+    git_pins: Arc<git_fetch::Pins>,
     shutdown: CancellationToken,
     task: Option<tokio::task::JoinHandle<()>>,
 }
 
 impl Handle {
+    /// Whether brew's git fetched anything, uninspected, since this was last
+    /// asked; see [`Config::with_brew_clients`].
+    #[must_use]
+    pub fn take_git_tunnelled(&self) -> bool {
+        self.git_tunnelled.swap(false, Ordering::Relaxed)
+    }
+
+    /// Scan a submodule at each of these commits too, if it is fetched: its
+    /// parent, which names them, was fetched by an earlier command.
+    pub fn pin_submodules(&self, commits: impl IntoIterator<Item = String>) {
+        self.git_pins
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .extend(commits);
+    }
+
     /// Signal shutdown and wait for the accept loop to exit.
     pub async fn stop(mut self) {
         self.shutdown.cancel();
@@ -697,11 +743,7 @@ impl Proxy {
                 return error_response(StatusCode::GATEWAY_TIMEOUT, "upstream timed out");
             }
         };
-        if !self.inner.git_tunnel_reported.swap(true, Ordering::Relaxed) {
-            tracing::info!(
-                "Homebrew's git cannot be given hood's CA; what it fetches passes uninspected"
-            );
-        }
+        self.inner.git_tunnelled.store(true, Ordering::Relaxed);
         tracing::debug!(%authority, "tunnel git (uninspected)");
         let on_upgrade = hyper::upgrade::on(&mut req);
         tokio::spawn(async move {
@@ -923,15 +965,15 @@ impl Proxy {
         let method = req.method().clone();
         let brew_curl =
             self.inner.config.brew_clients && user_agent(req.headers()).starts_with("Homebrew/");
-        // A cut-off transfer is only detectable under HTTP/1.1 framing.
-        let keepalive = brew_curl && req.version() == Version::HTTP_11;
+        let scan_url = target_url.to_string();
+        let (git, advertisement) = git_request(&req, &scan_url);
+        // A cut-off transfer is only detectable under HTTP/1.1 framing. Cargo's
+        // git gives up on silence too, and unpacking a repository takes longer
+        // than scanning a file; a pack cut short fails its checksum.
+        let keepalive = (brew_curl || git) && req.version() == Version::HTTP_11;
         // The bare address to dial and verify: `host_str()` brackets an IPv6
         // literal, a form neither the socket nor the TLS server name accepts.
-        let host = match target_url.host().ok_or_else(|| anyhow!("no host"))? {
-            url::Host::Domain(domain) => domain.to_owned(),
-            url::Host::Ipv4(ip) => ip.to_string(),
-            url::Host::Ipv6(ip) => ip.to_string(),
-        };
+        let host = bare_host(&target_url)?;
         let is_https = target_url.scheme() == "https";
         let port = target_url.port().unwrap_or(if is_https { 443 } else { 80 });
 
@@ -960,10 +1002,11 @@ impl Proxy {
             headers.remove(IF_RANGE);
         }
 
-        let scan_url = target_url.to_string();
+        let (req, wants) = upstream_body(req, git).await?;
+        let git_talk = self.inner.config.git_clients && (advertisement || git && wants.is_none());
         // Whatever the scanner can do without the response starts with the
         // request, so that it and the download overlap.
-        let early = if method == Method::HEAD {
+        let early = if method == Method::HEAD || git_talk {
             Anticipated::default()
         } else {
             Arc::clone(&self.inner.scanner).anticipate(&scan_url, disclosure)
@@ -987,14 +1030,16 @@ impl Proxy {
         // just yields a spurious "unexpected end of file" block. Its headers are
         // kept (a HEAD's echoed Content-Length), but its body is sent empty, not
         // streamed: whatever upstream framing might still deliver is unscanned.
-        if method == Method::HEAD
-            || parts.status == StatusCode::NO_CONTENT
-            || parts.status == StatusCode::NOT_MODIFIED
-            || content_length(&parts.headers) == Some(0)
-        {
+        if is_bodiless(&method, &parts) {
             tracing::debug!(url = %ShownUrl(&scan_url), "forward (no body to scan)");
             drop(body);
             return build_response(parts.status, parts.headers, full_body(Bytes::new()), None);
+        }
+
+        let old_git =
+            advertisement && parts.status == StatusCode::OK && !is_git_talk(&parts.headers);
+        if git_talk || old_git {
+            return self.relay_git_talk(&scan_url, parts, body, old_git);
         }
 
         let disk_cap = spill_cap(self.inner.config.max_scan_bytes);
@@ -1040,7 +1085,7 @@ impl Proxy {
             disclosure.min(Disclosure::Digest)
         };
         let provenance = (disclosure, early);
-        self.hold_until_assessed(body, scan_url, provenance, keepalive, parts)
+        self.hold_until_assessed(body, scan_url, provenance, wants, keepalive, parts)
             .await
     }
 
@@ -1106,6 +1151,7 @@ impl Proxy {
         body: ProxyBody,
         scan_url: String,
         provenance: (Disclosure, Anticipated),
+        wants: Option<Vec<u8>>,
         keepalive: bool,
         parts: hyper::http::response::Parts,
     ) -> Result<Response<ProxyBody>> {
@@ -1114,6 +1160,7 @@ impl Proxy {
         let size_hint = content_length(&parts.headers);
         let status = parts.status;
         let head = keepalive.then(|| Arc::new(Mutex::new(Vec::new())));
+        let is_git = wants.is_some();
         let assess = {
             let proxy = self.clone();
             let url = scan_url.clone();
@@ -1122,6 +1169,15 @@ impl Proxy {
                 let buffered =
                     collect_or_spill(body, &url, size_hint, ram_cap, disk_cap, head.as_deref())
                         .await?;
+                if status == StatusCode::OK
+                    && let Some(wants) = wants
+                    && let Some(verdict) = proxy.scan_git(&buffered, wants, &url).await
+                {
+                    return match verdict {
+                        Verdict::Allow => buffered.forward(),
+                        Verdict::Block(reason) => Ok(Assessed::Withhold(reason)),
+                    };
+                }
                 proxy.assess(buffered, &url, provenance, status).await
             }
         };
@@ -1136,6 +1192,9 @@ impl Proxy {
             return assessed?.into_response(status, parts.headers);
         }
         tracing::debug!(url = %ShownUrl(&scan_url), "holding download; keeping client alive");
+        if is_git {
+            crate::output::emit_holding(scan_url.strip_suffix(GIT_FETCH).unwrap_or(&scan_url));
+        }
         let (tx, mut rx) = tokio::sync::mpsc::channel(1);
         tokio::spawn(async move {
             if let Err(error) = release_held(assess, &head, &tx).await {
@@ -1145,6 +1204,86 @@ impl Proxy {
         });
         let body = StreamBody::new(futures_util::stream::poll_fn(move |cx| rx.poll_recv(cx)));
         build_response(status, parts.headers, BodyExt::boxed(body), None)
+    }
+
+    /// Send on what a git server says without sending objects. One of the `old`
+    /// kind says nothing of git: the client goes on to fetch the repository's
+    /// own files, packs among them, which hood does not unpack.
+    fn relay_git_talk(
+        &self,
+        url: &str,
+        parts: hyper::http::response::Parts,
+        body: Incoming,
+        old: bool,
+    ) -> Result<Response<ProxyBody>> {
+        if old {
+            let why = "its server only offers git's old HTTP protocol";
+            tracing::warn!(url = %ShownUrl(url), "git repository passes unscanned: {why}");
+            let verdict = self.inner.scanner.uninspectable(url, why);
+            return uninspected(verdict, url, parts.status, || Ok(passthrough_body(body)))?
+                .into_response(parts.status, parts.headers);
+        }
+        tracing::debug!(url = %ShownUrl(url), status = parts.status.as_u16(), "forward (git refs)");
+        build_response(parts.status, parts.headers, passthrough_body(body), None)
+    }
+
+    /// Judge a git response by the files in its pack. `None` when it has none
+    /// and is to be judged as it is.
+    async fn scan_git(
+        &self,
+        response: &Buffered,
+        wants: Vec<u8>,
+        scan_url: &str,
+    ) -> Option<Verdict> {
+        let response: std::io::Result<Box<dyn std::io::Read + Send>> = match response {
+            Buffered::Memory { bytes, .. } => Ok(Box::new(bytes.clone().reader())),
+            Buffered::Spilled { tmp, .. } => tmp.reopen().map(|file| Box::new(file) as _),
+            Buffered::Oversized { .. } => return None,
+        };
+        let limit = spill_cap(self.inner.config.max_scan_bytes);
+        let inner = Arc::clone(&self.inner);
+        let unpacked = tokio::task::spawn_blocking(move || {
+            let shims = crate::install::shim_dir().ok();
+            let git =
+                resolve_real_binary("git", shims.as_deref()).context("no git to unpack it with")?;
+            let response = std::io::BufReader::new(response.context("reopen spill file")?);
+            Ok(
+                match git_fetch::unpack(&git, response, wants, &inner.git_pins, limit)? {
+                    Fetched::Nothing => None,
+                    Fetched::NoFiles => Some(None),
+                    Fetched::Files(tar) => {
+                        let (sha256, _) = hash_file(tar.path())?;
+                        Some(Some((tar, sha256)))
+                    }
+                },
+            )
+        })
+        .await
+        .context("unpack task")
+        .flatten();
+
+        let repository = scan_url.strip_suffix(GIT_FETCH).unwrap_or(scan_url);
+        match unpacked {
+            // Still negotiating.
+            Ok(None) => self.inner.config.git_clients.then_some(Verdict::Allow),
+            Ok(Some(None)) => Some(Verdict::Allow),
+            Ok(Some(Some((tar, sha256)))) => {
+                let request = DiskScanRequest {
+                    url: repository.to_owned(),
+                    // A tar of hood's own making: nobody else knows its digest.
+                    disclosure: Disclosure::Nothing,
+                    early: Anticipated::default(),
+                    path: tar.path().to_path_buf(),
+                    sha256,
+                };
+                Some(self.inner.scanner.scan_disk(request).await)
+            }
+            Err(error) => {
+                let why = format!("{error:#}");
+                tracing::warn!(url = %ShownUrl(repository), error = why, "could not unpack git fetch to scan it");
+                Some(self.inner.scanner.uninspectable(repository, &why))
+            }
+        }
     }
 
     /// Assess a buffered body: scan it, log the decision, and hand back the
@@ -1216,8 +1355,7 @@ impl Proxy {
                             bytes = len,
                             "forward (from disk)"
                         );
-                        let body = BodyExt::boxed(StreamBody::new(spill_stream(&tmp)?));
-                        Assessed::Forward(body, Some(len))
+                        Buffered::Spilled { tmp, sha256, len }.forward()?
                     }
                     Verdict::Block(reason) => {
                         tracing::debug!(
@@ -1230,21 +1368,18 @@ impl Proxy {
                     }
                 }
             }
-            Buffered::Oversized {
-                tmp,
-                overflow,
-                rest,
-            } => {
+            oversized @ Buffered::Oversized { .. } => {
                 let limit = self.inner.config.max_scan_bytes;
-                let verdict = self.inner.scanner.scan_limit(scan_url, limit, None);
-                uninspected(verdict, scan_url, status, || {
-                    // What was spilled, then the frame that crossed the limit,
-                    // then the rest of the upstream body, unread by hood.
-                    let body = spill_stream(&tmp)?
-                        .chain(futures_util::stream::iter([Ok(Frame::data(overflow))]))
-                        .chain(BodyStream::new(rest));
-                    Ok(BodyExt::boxed(StreamBody::new(body)))
-                })?
+                match self.inner.scanner.scan_limit(scan_url, limit, None) {
+                    Verdict::Allow => {
+                        tracing::debug!(url = %ShownUrl(scan_url), status = status.as_u16(), "forward (unscanned)");
+                        oversized.forward()?
+                    }
+                    Verdict::Block(reason) => {
+                        tracing::debug!(url = %ShownUrl(scan_url), verdict = reason.label(), "block");
+                        Assessed::Withhold(reason)
+                    }
+                }
             }
         })
     }
@@ -1455,7 +1590,7 @@ async fn upstream_request(
     host: &str,
     port: u16,
     is_https: bool,
-    req: Request<Incoming>,
+    req: Request<ProxyBody>,
 ) -> Result<Response<Incoming>> {
     let tcp = tokio::time::timeout(UPSTREAM_CONNECT_TIMEOUT, TcpStream::connect((host, port)))
         .await
@@ -1481,7 +1616,7 @@ async fn upstream_request(
     }
 }
 
-async fn send_one<IO>(io: IO, req: Request<Incoming>) -> Result<Response<Incoming>>
+async fn send_one<IO>(io: IO, req: Request<ProxyBody>) -> Result<Response<Incoming>>
 where
     IO: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
@@ -1536,6 +1671,140 @@ enum Buffered {
         overflow: Bytes,
         rest: ProxyBody,
     },
+}
+
+impl Buffered {
+    /// The body as it arrived, cleared to forward.
+    fn forward(self) -> Result<Assessed> {
+        Ok(match self {
+            Self::Memory { bytes, .. } => {
+                let len = bytes.len() as u64;
+                Assessed::Forward(full_body(bytes), Some(len))
+            }
+            Self::Spilled { tmp, len, .. } => {
+                let body = BodyExt::boxed(StreamBody::new(spill_stream(&tmp)?));
+                Assessed::Forward(body, Some(len))
+            }
+            // What was spilled, then the frame that crossed the limit, then
+            // the rest of the upstream body, unread by hood.
+            Self::Oversized {
+                tmp,
+                overflow,
+                rest,
+            } => {
+                let body = spill_stream(&tmp)?
+                    .chain(futures_util::stream::iter([Ok(Frame::data(overflow))]))
+                    .chain(BodyStream::new(rest));
+                Assessed::Forward(BodyExt::boxed(StreamBody::new(body)), None)
+            }
+        })
+    }
+}
+
+/// How the path of every git fetch over HTTP ends.
+const GIT_FETCH: &str = "/git-upload-pack";
+
+/// How the URL of a git server's list of refs ends; the second when the
+/// repository's own holds a query.
+const GIT_REFS: [&str; 2] = [
+    "/info/refs?service=git-upload-pack",
+    "/info/refs&service=git-upload-pack",
+];
+
+/// The type of a request to a git server for refs or objects.
+const GIT_REQUEST: &str = "application/x-git-upload-pack-request";
+
+/// Whether a request is one to a git server for refs or objects, and whether it
+/// is the `GET` before those, for the server to advertise itself. The first is
+/// known by its type, which git always states: a repository's URL may end in a
+/// query, and then so does the request's.
+fn git_request(req: &Request<Incoming>, url: &str) -> (bool, bool) {
+    let headers = req.headers();
+    let git = req.method() == Method::POST
+        && headers
+            .get(CONTENT_TYPE)
+            .is_some_and(|kind| kind == GIT_REQUEST);
+    let advertisement = req.method() == Method::GET
+        && GIT_REFS.iter().any(|refs| url.ends_with(refs))
+        && user_agent(headers).starts_with("git/");
+    (git, advertisement)
+}
+
+/// Whether a response is in git's own protocol, and not a file off a server
+/// that knows nothing of it.
+fn is_git_talk(headers: &HeaderMap) -> bool {
+    headers
+        .get(CONTENT_TYPE)
+        .is_some_and(|kind| kind.as_bytes().starts_with(b"application/x-git-"))
+}
+
+/// Whether the response to a `method` request has no body.
+fn is_bodiless(method: &Method, response: &hyper::http::response::Parts) -> bool {
+    method == Method::HEAD
+        || response.status == StatusCode::NO_CONTENT
+        || response.status == StatusCode::NOT_MODIFIED
+        || content_length(&response.headers) == Some(0)
+}
+
+/// A URL's host as a socket or TLS server name takes it: an IPv6 literal
+/// without its brackets.
+fn bare_host(url: &url::Url) -> Result<String> {
+    Ok(match url.host().ok_or_else(|| anyhow!("no host"))? {
+        url::Host::Domain(domain) => domain.to_owned(),
+        url::Host::Ipv4(ip) => ip.to_string(),
+        url::Host::Ipv6(ip) => ip.to_string(),
+    })
+}
+
+/// The most a git fetch request may hold, decoded. Each object it names takes
+/// 50 bytes, so this is over a million.
+const GIT_REQUEST_LIMIT: u64 = 64 << 20;
+
+/// The request to send upstream, streamed on as it arrives unless it is a `git`
+/// fetch: that is read first, for the objects it wants. See [`FetchRequest`].
+///
+/// # Errors
+///
+/// When the client fails to send it, or it exceeds [`GIT_REQUEST_LIMIT`].
+async fn upstream_body(
+    req: Request<Incoming>,
+    git: bool,
+) -> Result<(Request<ProxyBody>, Option<Vec<u8>>)> {
+    use std::io::Read as _;
+    if !git {
+        return Ok((req.map(passthrough_body), None));
+    }
+    let (mut parts, body) = req.into_parts();
+    let limit = usize::try_from(GIT_REQUEST_LIMIT).unwrap_or(usize::MAX);
+    let body = http_body_util::Limited::new(body, limit)
+        .collect()
+        .await
+        .map_err(|error| anyhow!("read git request: {error}"))?
+        .to_bytes();
+    // Git compresses a long request.
+    let fetch = match content_encoding(&parts.headers) {
+        None => FetchRequest::parse(&body),
+        Some(encoding) if is_gzip(&encoding) => {
+            let mut decoded = Vec::new();
+            flate2::read::MultiGzDecoder::new(&body[..])
+                .take(GIT_REQUEST_LIMIT)
+                .read_to_end(&mut decoded)
+                .context("decode git request")?;
+            FetchRequest::parse(&decoded)
+        }
+        Some(_) => None,
+    };
+    let (body, wants) = match fetch {
+        Some(fetch) => {
+            parts.headers.remove(CONTENT_ENCODING);
+            (Bytes::from(fetch.body), Some(fetch.wants))
+        }
+        None => (body, None),
+    };
+    parts
+        .headers
+        .insert(CONTENT_LENGTH, HeaderValue::from(body.len()));
+    Ok((Request::from_parts(parts, full_body(body)), wants))
 }
 
 /// The next data frame of an upstream body, skipping trailers.

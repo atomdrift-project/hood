@@ -2,10 +2,18 @@
 
 All notable changes to hood. Versions follow [semantic versioning](https://semver.org/spec/v2.0.0.html).
 
-## 1.4.1 (2027-01-01)
+## 1.5.0 (2027-01-01)
+
+### Features
+
+- `git` is now wrapped: clones, fetches, pulls and submodules over HTTP(S) are scanned before anything is checked out.
+- Git dependencies fetched over HTTPS are now unpacked and scanned, not waved through as an opaque pack.
+- Third-party Homebrew taps are now scanned before `brew` runs their Ruby, and again whenever an update changes them.
+- Older `terraform` builds on macOS and Windows now have installed providers and modules scanned, and removed if blocked.
 
 ### Fixes
 
+- `brew` auto-updates again under hood, which had been switching that off by accident.
 - PowerShell in packages is now recognized under any filename, and `-EncodedCommand` is decoded however it is abbreviated or capitalized.
 - JARs inside encrypted or nested archives are now judged together with their contents, not as strangers.
 - The analysis cache now stays under its size cap; eviction used to lose the race, once by a full terabyte.

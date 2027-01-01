@@ -35,6 +35,9 @@ mod contract;
 mod debian;
 mod download;
 mod freebsd;
+mod git;
+#[path = "../git_server/mod.rs"]
+mod git_server;
 mod iac;
 mod ips;
 mod node;
@@ -1154,6 +1157,7 @@ fn every_supported_command_is_tested_and_required_in_ci() {
         debian::TOOLS,
         download::TOOLS,
         freebsd::TOOLS,
+        git::TOOLS,
         iac::TOOLS,
         node::TOOLS,
         python::TOOLS,

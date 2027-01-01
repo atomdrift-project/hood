@@ -22,6 +22,7 @@ use crate::{
 const fn fetching_args(tool: Tool) -> &'static [&'static str] {
     match tool {
         Tool::Curl | Tool::Wget => &["-O", "https://example.invalid/file"],
+        Tool::Git => &["clone", "https://example.invalid/repo"],
         Tool::Npm => &["install", "left-pad"],
         Tool::Pnpm | Tool::Yarn | Tool::Bun => &["add", "left-pad"],
         Tool::Npx | Tool::Pnpx | Tool::Bunx | Tool::Uvx => &["cowsay"],
@@ -60,7 +61,7 @@ async fn every_supported_command_is_intercepted_with_stand_ins() -> Result<()> {
     let bin = tempfile::tempdir()?;
     // Each stand-in records the argv it was called with, then fetches the test
     // URL with the real curl. The `env` branch answers hood's Go bridge query
-    // (`go env`) before the child runs. The file extension matters on Windows:
+    // (`go env`) before the child runs, and brew is asked where it lives. The file extension matters on Windows:
     // hood resolves a bare tool name through PATHEXT, and only a `.cmd` both
     // resolves and executes there.
     let (extension, script) = if cfg!(windows) {
@@ -69,6 +70,7 @@ async fn every_supported_command_is_intercepted_with_stand_ins() -> Result<()> {
             format!(
                 "@echo off\r\n\
                  if \"%~1\"==\"env\" (echo direct& echo off& exit /b 0)\r\n\
+                 if \"%~1\"==\"--repository\" (cd& exit /b 0)\r\n\
                  if \"%~3\"==\"repos\" if \"%~4\"==\"--export\" exit /b 0\r\n\
                  break>\"%HOOD_STAND_IN_ARGV%\"\r\n\
                  :args\r\n\
@@ -85,7 +87,7 @@ async fn every_supported_command_is_intercepted_with_stand_ins() -> Result<()> {
         (
             "",
             format!(
-                "#!/bin/sh\nif [ \"$1\" = env ]; then printf 'direct\\noff\\n'; exit 0; fi\nif [ \"$3\" = repos ] && [ \"$4\" = --export ]; then exit 0; fi\nprintf '%s\\n' \"$@\" > \"$HOOD_STAND_IN_ARGV\"\nexec '{}' -fsS -o \"$HOOD_STAND_IN_OUT\" \"$HOOD_STAND_IN_URL\"\n",
+                "#!/bin/sh\nif [ \"$1\" = env ]; then printf 'direct\\noff\\n'; exit 0; fi\nif [ \"$1\" = --repository ]; then pwd; exit 0; fi\nif [ \"$3\" = repos ] && [ \"$4\" = --export ]; then exit 0; fi\nprintf '%s\\n' \"$@\" > \"$HOOD_STAND_IN_ARGV\"\nexec '{}' -fsS -o \"$HOOD_STAND_IN_OUT\" \"$HOOD_STAND_IN_URL\"\n",
                 curl.display(),
             ),
         )
@@ -117,7 +119,10 @@ async fn every_supported_command_is_intercepted_with_stand_ins() -> Result<()> {
         // IPC), so a loopback stand-in cannot be intercepted on `127.0.0.1`.
         // Linux and macOS work around this with go_url()'s `0.0.0.0`; Windows
         // and the BSDs refuse `0.0.0.0`, so skip those combinations here.
-        if (*tool == Tool::Go && cfg!(windows))
+        // git is told of the proxy by its own configuration, which curl does
+        // not read; the `git` module tests the real one.
+        if *tool == Tool::Git
+            || (*tool == Tool::Go && cfg!(windows))
             || (*tool == Tool::Pulumi && !cfg!(any(target_os = "linux", target_os = "macos")))
         {
             continue;

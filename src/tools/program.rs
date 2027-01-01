@@ -273,6 +273,9 @@ pub async fn run_tool(
         {
             env.apt_args(args)?
         }
+        Some(PreparedChildEnv { env, .. }) if program.tool() == Some(Tool::Git) => {
+            env.git_args(args)
+        }
         Some(PreparedChildEnv { env, .. }) if program.tool() == Some(Tool::Zypper) => {
             super::zypper::args(&binary, env, args).await?
         }

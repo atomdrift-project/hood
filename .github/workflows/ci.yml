@@ -128,7 +128,7 @@ jobs:
             zig: aarch64-macos
             zig-sha256: b607e9b9234790a008116ae5bdb71c6243b84b9fb42a53a9e70fde41c06c536a
     env:
-      HOOD_REQUIRE_TOOL_INTEGRATION: curl,wget,brew,npm,npx,pnpm,pnpx,yarn,rush,rushx,bun,bunx,pip,pip3,pipx,uv,uvx,poetry,pdm,go,cargo,zig,rpm,ansible-galaxy,terraform,tofu,pulumi
+      HOOD_REQUIRE_TOOL_INTEGRATION: curl,wget,git,brew,npm,npx,pnpm,pnpx,yarn,rush,rushx,bun,bunx,pip,pip3,pipx,uv,uvx,poetry,pdm,go,cargo,zig,rpm,ansible-galaxy,terraform,tofu,pulumi
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:

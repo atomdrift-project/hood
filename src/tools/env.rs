@@ -19,6 +19,7 @@ use crate::go_bridge::GoChildEnv;
 pub(super) enum TrustProfile {
     Curl,
     Wget,
+    Git,
     Node,
     Pip,
     Uv,
@@ -39,6 +40,9 @@ pub(super) enum TrustProfile {
 /// outranks it, but npm ignores an empty variable, so the value is a name no
 /// real host has (`.invalid` is reserved by RFC 6761).
 const NPM_NOPROXY: &str = "invalid";
+
+/// The name of the file holding hood's CA.
+pub(super) const CA_FILE: &str = "hood-ca.pem";
 
 /// Universal proxy env vars, in both cases — some clients only consult one.
 const PROXY_VARS: [&str; 6] = [
@@ -67,6 +71,8 @@ pub struct ChildEnv {
     dir: PathBuf,
     /// macOS Go module/sumdb bridge settings, when enabled for this run.
     go: Option<GoChildEnv>,
+    /// Variables set for this run alone, over any the tool's profile sets.
+    extra: BTreeMap<&'static str, OsString>,
 }
 
 /// Child environment coupled to the temporary CA file it references.
@@ -83,6 +89,11 @@ impl PreparedChildEnv {
     /// Add macOS Go bridge settings to the environment.
     pub fn set_go_bridge(&mut self, go: GoChildEnv) {
         self.env.go = Some(go);
+    }
+
+    /// Set a variable for every command run from now on.
+    pub fn set(&mut self, name: &'static str, value: &str) {
+        self.env.extra.insert(name, OsString::from(value));
     }
 }
 
@@ -116,6 +127,24 @@ impl ChildEnv {
         std::fs::set_permissions(&fetcher, std::fs::Permissions::from_mode(0o755))
             .context("chmod pkg_add fetcher")?;
         Ok(fetcher)
+    }
+
+    /// git's arguments, with hood's proxy configured ahead of the user's own.
+    /// git passes such settings on to the git commands it runs, as for
+    /// submodules, and to nothing else.
+    pub(super) fn git_args(&self, args: Vec<OsString>) -> Vec<OsString> {
+        let mut settings = vec![format!("http.proxy={}", self.proxy_url)];
+        if cfg!(windows) {
+            // Schannel ignores a CA file unless told otherwise, then rejects
+            // hood's certificate for lacking a revocation endpoint.
+            settings.push("http.schannelUseSSLCAInfo=true".to_owned());
+            settings.push("http.schannelCheckRevoke=false".to_owned());
+        }
+        settings
+            .into_iter()
+            .flat_map(|setting| [OsString::from("-c"), OsString::from(setting)])
+            .chain(args)
+            .collect()
     }
 
     /// IPS reads its HTTPS CA from a global transport option.
@@ -157,8 +186,11 @@ impl ChildEnv {
         let proxy = OsString::from(&self.proxy_url);
         let ca = OsString::from(&self.ca_pem_path);
 
-        for k in PROXY_VARS {
-            out.insert(k, proxy.clone());
+        // git is told by configuration instead; see `ChildEnv::git_args`.
+        if profile != TrustProfile::Git {
+            for k in PROXY_VARS {
+                out.insert(k, proxy.clone());
+            }
         }
 
         // Neutralize any inherited NO_PROXY exclusion list. A curl/Go/Node child
@@ -179,6 +211,7 @@ impl ChildEnv {
         out.insert("GIT_SSL_CAINFO", ca.clone());
 
         match profile {
+            TrustProfile::Git => {}
             TrustProfile::Curl => {
                 out.insert("CURL_CA_BUNDLE", ca.clone());
                 out.insert("SSL_CERT_FILE", ca);
@@ -265,8 +298,6 @@ impl ChildEnv {
                 // For `HOMEBREW_NO_ENV_FILTERING` and builds from source.
                 out.insert("CURL_CA_BUNDLE", ca.clone());
                 out.insert("SSL_CERT_FILE", ca);
-                // Auto update is declared, not suppressed.
-                out.insert("HOMEBREW_NO_AUTO_UPDATE", OsString::from("0"));
             }
             // System package managers reach the network through one of a few
             // TLS backends: libfetch (FreeBSD pkg, Alpine apk-tools) reads
@@ -307,6 +338,7 @@ impl ChildEnv {
                 self.insert_exec_trust(&mut out, &ca, &proxy);
             }
         }
+        out.extend(self.extra.clone());
         out
     }
 
@@ -616,7 +648,7 @@ pub fn prepare_child_env(proxy_addr: SocketAddr, ca_pem: &str) -> Result<Prepare
         std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o755))
             .context("chmod CA tempdir")?;
     }
-    let pem_path = dir.path().join("hood-ca.pem");
+    let pem_path = dir.path().join(CA_FILE);
     write_shared(&pem_path, ca_pem.as_bytes()).context("write CA pem")?;
 
     let proxy_url = format!("http://{proxy_addr}");
@@ -638,6 +670,7 @@ pub fn prepare_child_env(proxy_addr: SocketAddr, ca_pem: &str) -> Result<Prepare
             curlrc_path,
             dir: dir.path().to_path_buf(),
             go: None,
+            extra: BTreeMap::new(),
         },
         _ca_dir: dir,
     })
@@ -656,6 +689,7 @@ mod tests {
             curlrc_path: PathBuf::from("/tmp/curlrc"),
             dir: PathBuf::from("/tmp"),
             go: None,
+            extra: BTreeMap::new(),
         }
     }
 
@@ -977,10 +1011,6 @@ mod tests {
         let exec = env.vars_for_program(&Program::command("/tmp/example").unwrap());
         for &tool in Tool::SHIMMABLE {
             for key in env.vars_for(tool).keys() {
-                // Homebrew's own update policy, not a trust setting.
-                if *key == "HOMEBREW_NO_AUTO_UPDATE" {
-                    continue;
-                }
                 assert!(
                     exec.contains_key(key),
                     "exec env lacks {key}, which {tool:?} sets"

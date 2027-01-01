@@ -291,6 +291,19 @@ pub fn emit_unchecked(path: &std::path::Path, error: &str) {
     ));
 }
 
+/// Say, on a terminal, why git has gone quiet: a large repository is held for
+/// as long as it takes to download whole and scan, its progress reports with it.
+pub(crate) fn emit_holding(url: &str) {
+    let mut stderr = io::stderr().lock();
+    if stderr.is_terminal() {
+        drop(writeln!(
+            stderr,
+            "hood: downloading and scanning {} before git sees it",
+            ShownUrl(url)
+        ));
+    }
+}
+
 /// The closing line of `hood scan`.
 pub fn emit_files_scanned(total: usize, blocked: usize, unchecked: usize) {
     let mut stderr = io::stderr().lock();

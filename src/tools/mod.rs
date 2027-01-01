@@ -6,10 +6,13 @@
 //! `cargo install` fetch, so they run through the proxy; `go build`,
 //! `npm test` and `cargo build` do not, so they run untouched.
 
+pub mod brew;
 mod dispatch;
 mod env;
+pub mod git;
 mod go_buildinfo;
 mod program;
+pub mod terraform;
 mod zypper;
 
 pub use dispatch::{Dispatch, dispatch};
@@ -53,6 +56,8 @@ enum Fetch {
     Pacman,
     /// yay and paru: pacman's flags, a bare upgrade, and implicit AUR installs.
     AurHelper,
+    /// git: the commands that download objects.
+    Git,
     /// Every makepkg build fetches its sources.
     Makepkg,
     /// Only a remote URL argument fetches.
@@ -152,6 +157,9 @@ tools! {
     Curl => spec("curl", Everywhere, TrustProfile::Curl, Always),
     /// gnutls or openssl; honors `SSL_CERT_FILE`.
     Wget => spec("wget", Everywhere, TrustProfile::Wget, Always),
+    /// libcurl. Told of hood by configuration, which only git reads, and not by
+    /// the environment, which its credential helpers and hooks share.
+    Git => spec("git", Everywhere, TrustProfile::Git, Fetch::Git),
     /// Node; honors `NODE_EXTRA_CA_CERTS`.
     Npm => spec("npm", Everywhere, TrustProfile::Node, Verbs {
         installs: NPM_INSTALLS,
@@ -382,14 +390,22 @@ impl Tool {
         None
     }
 
-    /// Why a specific installed binary for `self` must run unscanned on this
-    /// platform, if any.
+    /// Why this invocation must run unscanned with what is installed or
+    /// configured here, if it must.
     ///
+    /// git may be configured with a proxy or certificates of its own.
     /// Standalone Go CLIs (`terraform`, `tofu`, `pulumi`) honor `SSL_CERT_FILE`
     /// on macOS and Windows only from Go 1.27 onward; older binaries reject
     /// hood's ephemeral CA on every HTTPS request.
     #[must_use]
-    pub fn binary_unscanned_reason(self, shim_dir: Option<&std::path::Path>) -> Option<String> {
+    pub fn unscanned_here(
+        self,
+        args: &[std::ffi::OsString],
+        shim_dir: Option<&std::path::Path>,
+    ) -> Option<String> {
+        if self == Self::Git {
+            return git::unscanned_reason(args, shim_dir);
+        }
         if !cfg!(any(target_os = "macos", windows))
             || !matches!(self, Self::Terraform | Self::Tofu | Self::Pulumi)
         {
@@ -430,6 +446,32 @@ impl std::fmt::Display for Tool {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(self.name())
     }
+}
+
+/// Every file under `directory`. Symbolic links are followed only to directories
+/// at most `links` levels down.
+///
+/// # Errors
+///
+/// When a directory cannot be listed.
+pub(crate) fn files(
+    directory: &std::path::Path,
+    links: usize,
+) -> std::io::Result<Vec<std::path::PathBuf>> {
+    let mut files = Vec::new();
+    let mut pending = vec![(directory.to_owned(), 1)];
+    while let Some((directory, level)) = pending.pop() {
+        for entry in std::fs::read_dir(directory)? {
+            let entry = entry?;
+            let (path, kind) = (entry.path(), entry.file_type()?);
+            if kind.is_dir() || (level <= links && kind.is_symlink() && path.is_dir()) {
+                pending.push((path, level + 1));
+            } else if kind.is_file() {
+                files.push(path);
+            }
+        }
+    }
+    Ok(files)
 }
 
 #[cfg(test)]

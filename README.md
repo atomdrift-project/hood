@@ -57,9 +57,9 @@ In CI, prefix the command (`hood npm ci`), or wrap any proxy-aware tool with `ho
 
 ### System package managers
 
-With a root-owned Hood installation, run `hood install --user root` as root to wrap supported package managers in root's shell. Pass `--command pacman` to install a single wrapper. Use `doas` if configured for the command, otherwise `sudo` if configured, or run the command in a root login shell opened with `su -`.
+Run `hood install --user root` as root to wrap supported package managers in root's shell. Root may not have Hood on its PATH, so `hood install` prints the full command. Pass `--command pacman` to install a single wrapper. Use `doas` if configured for the command, otherwise `sudo` if configured, or run the command in a root login shell opened with `su -`.
 
-Root shell setup covers `pacman`, `dnf`, `yum`, remote downloads made by `rpm`, `apk`, and `zypper` on Linux, `pkg_add` on OpenBSD and NetBSD, and `pkg` on FreeBSD and OmniOS. Run `hood uninstall --user root --command pacman` as root to roll back one wrapper, or `hood uninstall --user root` to remove all of root's wrappers and shell setup. Each wrapper uses a root-owned Hood binary and a trusted system PATH. For a one-off recovery, invoke the package manager by its full system path.
+Root shell setup covers `pacman`, `dnf`, `yum`, remote downloads made by `rpm`, `apk`, and `zypper` on Linux, `pkg_add` on OpenBSD and NetBSD, and `pkg` on FreeBSD and OmniOS. Run `hood uninstall --user root --command pacman` as root to roll back one wrapper, or `hood uninstall --user root` to remove all of root's wrappers and shell setup. Each wrapper uses a trusted system PATH and a Hood binary only root can change: if the one you ran is not, such as one in your home directory, setup copies it to `/usr/local/lib/hood/hood`, which the APT check shares. Run setup again after upgrading to refresh that copy. For a one-off recovery, invoke the package manager by its full system path.
 
 Direct commands such as `sudo pacman` may resolve the package manager through sudo's `secure_path`. To scan those downloads explicitly, run `sudo /usr/local/bin/hood pacman -Syu`, or use the equivalent `doas` command with a root-owned Hood binary.
 

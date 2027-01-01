@@ -11,6 +11,8 @@ use std::process::{Command, Stdio};
 
 use anyhow::{Context, Result, bail};
 
+use crate::apt_hook;
+
 use super::{
     InstallReport, Layout, ROOT_LAUNCHER_LINK, Tool, accounts, install_link, install_profiles,
     posix_quote, print_install_report, print_uninstall_report, shell_configs, uninstall_at,
@@ -90,8 +92,11 @@ pub(crate) fn trusted_shim_binary(path: PathBuf) -> Option<PathBuf> {
 }
 
 pub(super) fn trusted_current_exe() -> Result<PathBuf> {
-    let exe = std::env::current_exe().context("locate Hood executable")?;
-    let exe = trusted_path(&exe)
+    trusted_exe(&std::env::current_exe().context("locate Hood executable")?)
+}
+
+fn trusted_exe(exe: &Path) -> Result<PathBuf> {
+    let exe = trusted_path(exe)
         .context("use a root-owned Hood installation, such as /usr/local/bin/hood")?;
     if exe.metadata()?.mode() & 0o6000 != 0 {
         bail!("Hood must have no setuid or setgid bit");
@@ -197,7 +202,7 @@ pub(super) fn install(force: bool, tool: Option<Tool>) -> Result<()> {
         bail!("{} has no root wrapper on this system", tool.name());
     }
     if accounts::euid() != 0 {
-        let exe = admin_executable();
+        let exe = std::env::current_exe().context("locate Hood executable")?;
         let mut args = vec!["install", "--user", "root"];
         if let Some(tool) = tool {
             args.extend(["--command", tool.name()]);
@@ -206,11 +211,11 @@ pub(super) fn install(force: bool, tool: Option<Tool>) -> Result<()> {
             args.push("--force");
         }
         bail!(
-            "root setup requires a root-owned Hood installation. {}",
+            "root setup must run as root: {}",
             elevation_hint(&exe, &args)
         );
     }
-    let exe = trusted_current_exe()?;
+    let exe = std::env::current_exe().context("locate Hood executable")?;
     let account = accounts::lookup(OsStr::new("root"))?;
     if account.uid != 0 {
         bail!("the root account must have UID 0");
@@ -228,7 +233,12 @@ pub(super) fn install(force: bool, tool: Option<Tool>) -> Result<()> {
 
     let layout = layout(&home);
     let system_path = std::env::join_paths(dirs).context("build root shim PATH")?;
-    let report = install_at(&layout, &exe, &system_path, &found, force)?;
+    let report =
+        root_exe(&exe).and_then(|exe| install_at(&layout, &exe, &system_path, &found, force));
+    // Drop a copy this setup does not use, or failed to.
+    let pruned = apt_hook::prune_root_copy();
+    let report = report?;
+    pruned?;
     print_install_report(&layout, &report);
     let hood = shell_path(&exe);
     eprintln!("  Remove one: {hood} uninstall --user root --command {first}");
@@ -272,6 +282,25 @@ fn install_at(
     }
     install_profiles(layout, exe, &mut report)?;
     Ok(report)
+}
+
+/// The Hood root's wrappers run: `exe` if only root can change it, otherwise
+/// root's copy of it, which the APT check shares.
+fn root_exe(exe: &Path) -> Result<PathBuf> {
+    trusted_exe(exe).or_else(|_| trusted_exe(&apt_hook::install_root_copy(exe)?))
+}
+
+/// Whether root's installed wrappers run the Hood at `exe`. When that cannot be
+/// told, assume they do.
+pub(crate) fn root_wrappers_run(exe: &Path) -> bool {
+    let Ok(account) = accounts::lookup(OsStr::new("root")) else {
+        return true;
+    };
+    read_launcher(&account.home.join(".hood/root/hood")).map_or(true, |launcher| {
+        launcher.is_some_and(|source| {
+            String::from_utf8_lossy(&source).contains(&posix_quote(&exe.to_string_lossy()))
+        })
+    })
 }
 
 fn launcher_source(exe: &Path, home: &Path, path: &OsStr) -> Result<String> {
@@ -361,6 +390,7 @@ pub(super) fn uninstall(home: &Path, tool: Option<Tool>) -> Result<()> {
         if read_launcher(&launcher)?.is_some() {
             fs::remove_file(&launcher).with_context(|| format!("remove {}", launcher.display()))?;
         }
+        apt_hook::prune_root_copy()?;
         drop(fs::remove_dir(&directory));
         drop(fs::remove_dir(home.join(".hood")));
         print_uninstall_report(&report);
@@ -380,14 +410,12 @@ pub(super) fn recommend() {
     {
         return;
     }
-    eprintln!(
-        "Root shells (with root-owned Hood): {}",
-        elevation_hint(&admin_executable(), &["install", "--user", "root"]),
-    );
-}
-
-fn admin_executable() -> PathBuf {
-    trusted_current_exe().unwrap_or_else(|_| PathBuf::from("/usr/local/bin/hood"))
+    if let Ok(exe) = std::env::current_exe() {
+        eprintln!(
+            "Root shells: {}",
+            elevation_hint(&exe, &["install", "--user", "root"])
+        );
+    }
 }
 
 fn elevation_hint(exe: &Path, args: &[&str]) -> String {

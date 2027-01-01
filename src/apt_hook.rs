@@ -36,7 +36,8 @@ DPkg::Pre-Install-Pkgs { "if [ -x /usr/local/lib/hood/apt-hook ]; then /usr/loca
 struct Paths {
     /// apt's configuration fragment; the hook is on exactly when it exists.
     conf: PathBuf,
-    /// Holds root's copy of hood, and the script apt runs.
+    /// Holds root's only copy of hood, which root's shell wrappers share, and
+    /// the script apt runs.
     lib: PathBuf,
     /// Root's rules and caches: the hook's `HOME`.
     state: PathBuf,
@@ -133,7 +134,7 @@ pub(crate) fn install() -> Result<()> {
 /// first, so apt is free of hood even if the rest fails.
 pub(crate) fn uninstall() -> Result<()> {
     let paths = Paths::under(Path::new("/"));
-    if ![&paths.conf, &paths.lib, &paths.state]
+    if ![&paths.conf, &paths.hook(), &paths.state]
         .iter()
         .any(|path| path.exists())
     {
@@ -146,7 +147,7 @@ pub(crate) fn uninstall() -> Result<()> {
             "uninstall",
         );
     }
-    remove_files(&paths)?;
+    remove_files(&paths, crate::install::root_wrappers_run(&paths.hood()))?;
     eprintln!("hood no longer checks packages apt installs.");
     Ok(())
 }
@@ -225,32 +226,65 @@ fn elevate(hood_bin: &Path, action: &str) -> Result<()> {
     Ok(())
 }
 
+/// Install or refresh root's copy of `hood_bin`, and return its path.
+pub(crate) fn install_root_copy(hood_bin: &Path) -> Result<PathBuf> {
+    let paths = Paths::under(Path::new("/"));
+    copy_hood(&paths, hood_bin)?;
+    Ok(paths.hood())
+}
+
+/// Remove root's copy of hood once neither apt nor root's wrappers run it.
+pub(crate) fn prune_root_copy() -> Result<()> {
+    let paths = Paths::under(Path::new("/"));
+    prune_copy(&paths, crate::install::root_wrappers_run(&paths.hood()))
+}
+
+fn prune_copy(paths: &Paths, wrappers_run_it: bool) -> Result<()> {
+    if wrappers_run_it || paths.hook().exists() {
+        return Ok(());
+    }
+    remove_if_present(&paths.hood())?;
+    // Only once empty: anything else in it is not hood's.
+    drop(fs::remove_dir(&paths.lib));
+    Ok(())
+}
+
+fn remove_if_present(file: &Path) -> Result<()> {
+    match fs::remove_file(file) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+            Err(e).with_context(|| format!("remove {}", file.display()))
+        }
+        _ => Ok(()),
+    }
+}
+
+fn create_dir(dir: &Path, mode: u32) -> Result<()> {
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(mode)
+        .create(dir)
+        .with_context(|| format!("create {}", dir.display()))
+}
+
+fn copy_hood(paths: &Paths, hood_bin: &Path) -> Result<()> {
+    create_dir(&paths.lib, 0o755)?;
+    let binary = fs::read(hood_bin).with_context(|| format!("read {}", hood_bin.display()))?;
+    write_atomic(&paths.hood(), &binary, 0o755)
+}
+
 /// Install root's copy of `hood_bin` and the script, but do not turn them on.
 fn install_files(paths: &Paths, hood_bin: &Path) -> Result<()> {
-    for (dir, mode) in [(&paths.lib, 0o755), (&paths.state, 0o700)] {
-        fs::DirBuilder::new()
-            .recursive(true)
-            .mode(mode)
-            .create(dir)
-            .with_context(|| format!("create {}", dir.display()))?;
-    }
-    let binary = fs::read(hood_bin).with_context(|| format!("read {}", hood_bin.display()))?;
-    write_atomic(&paths.hood(), &binary, 0o755)?;
+    create_dir(&paths.state, 0o700)?;
+    copy_hood(paths, hood_bin)?;
     write_atomic(&paths.hook(), HOOK.as_bytes(), 0o755)
 }
 
-/// Remove every part of the hook, the configuration first.
-fn remove_files(paths: &Paths) -> Result<()> {
-    for file in [&paths.conf, &paths.hook(), &paths.hood()] {
-        match fs::remove_file(file) {
-            Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
-                return Err(e).with_context(|| format!("remove {}", file.display()));
-            }
-            _ => {}
-        }
-    }
-    // Only once empty: anything else in it is not hood's.
-    drop(fs::remove_dir(&paths.lib));
+/// Remove every part of the hook, the configuration first. Root's copy of hood
+/// stays if root's wrappers run it.
+fn remove_files(paths: &Paths, wrappers_run_hood: bool) -> Result<()> {
+    remove_if_present(&paths.conf)?;
+    remove_if_present(&paths.hook())?;
+    prune_copy(paths, wrappers_run_hood)?;
     match fs::remove_dir_all(&paths.state) {
         Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
             Err(e).with_context(|| format!("remove {}", paths.state.display()))
@@ -319,11 +353,17 @@ mod tests {
         let theirs = paths.lib.join("not-hoods");
         fs::write(&neighbor, b"").unwrap();
         fs::write(&theirs, b"").unwrap();
-        remove_files(&paths).unwrap();
+        // While the hook is installed, it keeps the copy.
+        prune_copy(&paths, false).unwrap();
+        assert!(paths.hood().exists());
+        // Without it, root's wrappers still may.
+        remove_files(&paths, true).unwrap();
+        assert!(!paths.hook().exists() && paths.hood().exists());
+        remove_files(&paths, false).unwrap();
         assert!(!paths.conf.exists() && !paths.hood().exists() && !paths.state.exists());
         assert!(neighbor.exists() && theirs.exists());
         // Nothing left to remove is not an error.
-        remove_files(&paths).unwrap();
+        remove_files(&paths, false).unwrap();
     }
 
     #[test]

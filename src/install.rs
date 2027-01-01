@@ -33,7 +33,7 @@ mod accounts;
 #[cfg(unix)]
 mod root;
 #[cfg(unix)]
-pub(crate) use root::{elevation_for, trusted_shim_binary};
+pub(crate) use root::{elevation_for, root_wrappers_run, trusted_shim_binary};
 
 /// Sentinel marker bookending hood's edits in a shell rc file.
 const MARK_BEGIN: &str = "# >>> hood shim (added by `hood install`) >>>";

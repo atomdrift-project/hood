@@ -72,7 +72,7 @@ pub(crate) fn emit_holding(url: &str) {
                 line(
                     c,
                     &Mark::Busy.paint(c),
-                    Some(&name(url)),
+                    name(url).as_deref(),
                     &[fg(c.dim, "scanning...")],
                 )
             });
@@ -80,9 +80,11 @@ pub(crate) fn emit_holding(url: &str) {
     }
 }
 
-fn name(url: &str) -> String {
+/// What to call the download at `url`, if it has a name worth reading.
+fn name(url: &str) -> Option<String> {
     let label = artifact_label(url);
-    label.strip_suffix(".git").unwrap_or(&label).to_owned()
+    let name = label.strip_suffix(".git").unwrap_or(&label);
+    (name.chars().count() <= MAX_NAME).then(|| name.to_owned())
 }
 
 /// `None` when nothing was downloaded, or a panel has just told the whole
@@ -107,8 +109,7 @@ fn receipt(c: Palette, s: &ScanSummary, files: &str) -> Option<String> {
         .first
         .as_deref()
         .filter(|_| total == 1 && s.files == 0)
-        .map(name)
-        .filter(|name| name.chars().count() <= MAX_NAME);
+        .and_then(name);
     let counts = [
         count(downloads, "download", "downloads"),
         count(s.files, files, &format!("{files}s")),
@@ -181,18 +182,18 @@ mod tests {
     #[test]
     fn one_download_is_named_and_many_are_counted() {
         for (summary, expected) in [
-            (passed(1, 0), " ✓ hood[express] · scanned clean in 1.4s\n"),
-            (passed(1, 1), " ✓ hood[express] · clean\n"),
+            (passed(1, 0), "✓ hood[express] · scanned clean in 1.4s\n"),
+            (passed(1, 1), "✓ hood[express] · clean\n"),
             (
                 passed(212, 209),
-                " ✓ hood · 212 downloads · all clean in 1.4s\n",
+                "✓ hood · 212 downloads · all clean in 1.4s\n",
             ),
             (
                 ScanSummary {
                     files: 387,
                     ..passed(389, 0)
                 },
-                " ✓ hood · 2 downloads, 387 tap files · all clean in 1.4s\n",
+                "✓ hood · 2 downloads, 387 tap files · all clean in 1.4s\n",
             ),
             (
                 ScanSummary {
@@ -202,7 +203,7 @@ mod tests {
                     )),
                     ..passed(1, 0)
                 },
-                " ✓ hood · 1 download · scanned clean in 1.4s\n",
+                "✓ hood · 1 download · scanned clean in 1.4s\n",
             ),
         ] {
             assert_eq!(plain(&summary).as_deref(), Some(expected));
@@ -218,11 +219,11 @@ mod tests {
         };
         assert_eq!(
             plain(&unscanned).as_deref(),
-            Some(" ⚠ hood · 141 downloads · 1 not scanned, 140 clean\n")
+            Some("⚠ hood · 141 downloads · 1 not scanned, 140 clean\n")
         );
         assert_eq!(
             plain(&one(unscanned)).as_deref(),
-            Some(" ⚠ hood[express] · not scanned\n")
+            Some("⚠ hood[express] · not scanned\n")
         );
         let mixed = ScanSummary {
             hostile_blocked: 1,
@@ -231,7 +232,7 @@ mod tests {
         };
         assert_eq!(
             plain(&mixed).as_deref(),
-            Some(" ✗ hood · 141 downloads · 1 blocked, 2 flagged but allowed, 138 clean\n")
+            Some("✗ hood · 141 downloads · 1 blocked, 2 flagged but allowed, 138 clean\n")
         );
     }
 

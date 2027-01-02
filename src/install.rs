@@ -360,7 +360,7 @@ fn warn_if_profiles_blocked() {
         say(
             Mark::Warn,
             &format!(
-                "Windows PowerShell's execution policy is {policy}, so it will not run the profile hood wrote.\n   \
+                "Windows PowerShell's execution policy is {policy}, so it will not run the profile hood wrote.\n  \
                  Allow it with `Set-ExecutionPolicy -Scope CurrentUser RemoteSigned`."
             ),
         );

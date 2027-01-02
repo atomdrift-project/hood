@@ -127,8 +127,8 @@ pub(crate) fn install() -> Result<()> {
     say(
         Mark::Done,
         &format!(
-            "APT check installed: every package is scanned before apt installs it\n   \
-             Skip it once as root: HOOD_BYPASS=3 apt install <package>\n   \
+            "APT check installed: every package is scanned before apt installs it\n  \
+             Skip it once as root: HOOD_BYPASS=3 apt install <package>\n  \
              Remove it: hood uninstall --apt (or remove {} as root)",
             paths.conf.display()
         ),
@@ -186,7 +186,7 @@ pub(crate) fn offer() {
     } else if let Err(error) = install() {
         say(
             Mark::Fail,
-            &format!("{error:#}\n   To try again: hood install --apt"),
+            &format!("{error:#}\n  To try again: hood install --apt"),
         );
     }
 }
@@ -199,7 +199,7 @@ pub(crate) fn uninstall_if_present() {
         say(
             Mark::Fail,
             &format!(
-                "{error:#}\n   To disable the APT check, remove /etc/apt/apt.conf.d/50hood as root."
+                "{error:#}\n  To disable the APT check, remove /etc/apt/apt.conf.d/50hood as root."
             ),
         );
     }

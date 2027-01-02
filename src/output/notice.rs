@@ -1,8 +1,8 @@
-//! Hood's voice: `✓ hood[express] · what happened`.
+//! Hood's voice: `✓ hood[git:express] · what happened`.
 //!
 //! Every line hood prints amid another tool's output says whose it is, in that
-//! one form. The brackets hold what the line is about: the one thing hood is
-//! working on or, when there is no one thing, the tool it runs.
+//! one form. The brackets hold the tool hood runs and, when the line is about
+//! one thing, what that is.
 //!
 //! Off a terminal the same line is `hood: what happened`, for logs and scripts.
 
@@ -61,20 +61,21 @@ pub fn say(mark: Mark, text: &str) {
     }
 }
 
-/// ` ✓ hood[subject] · part · part`, tagged as syslog tags a process; the
-/// subject is the tool unless given. `mark` and `parts` are already colored.
+/// `✓ hood[tool:subject] · part · part`, tagged as syslog tags a process.
+/// `mark` and `parts` are already colored.
 pub(super) fn line(c: Palette, mark: &str, subject: Option<&str>, parts: &[String]) -> String {
     let dot = fg(c.chrome, " · ");
-    let tag = tag(c, subject.or_else(|| TOOL.get().map(String::as_str)));
-    format!(" {mark} {tag}{dot}{}\n", parts.join(&dot))
+    let tag = tag(c, TOOL.get().map(String::as_str), subject);
+    format!("{mark} {tag}{dot}{}\n", parts.join(&dot))
 }
 
-fn tag(c: Palette, subject: Option<&str>) -> String {
+fn tag(c: Palette, tool: Option<&str>, subject: Option<&str>) -> String {
     let hood = fg_bold(c.text, "hood");
-    subject.map_or_else(
-        || hood.clone(),
-        |subject| format!("{hood}{}", fg(c.dim, &format!("[{subject}]"))),
-    )
+    let about: Vec<_> = tool.into_iter().chain(subject).collect();
+    if about.is_empty() {
+        return hood;
+    }
+    format!("{hood}{}", fg(c.dim, &format!("[{}]", about.join(":"))))
 }
 
 /// Whether the user asked hood to keep to what matters.
@@ -193,10 +194,16 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_tag_names_hood_and_the_tool_it_runs() {
-        let c = Palette::dark();
-        assert_eq!(without_escapes(&tag(c, Some("git"))), "hood[git]");
-        assert_eq!(without_escapes(&tag(c, None)), "hood");
+    fn the_tag_names_hood_the_tool_it_runs_and_the_subject() {
+        for (tool, subject, expected) in [
+            (Some("git"), Some("express"), "hood[git:express]"),
+            (Some("git"), None, "hood[git]"),
+            (None, Some("rules"), "hood[rules]"),
+            (None, None, "hood"),
+        ] {
+            let tag = tag(Palette::dark(), tool, subject);
+            assert_eq!(without_escapes(&tag), expected);
+        }
     }
 
     #[test]
@@ -237,6 +244,6 @@ mod tests {
             logged(false, true),
             "hood: warn: scan::fetch: no answer host=\"x\"\n"
         );
-        assert_eq!(logged(true, false), " ⚠ hood · no answer host=\"x\"\n");
+        assert_eq!(logged(true, false), "⚠ hood · no answer host=\"x\"\n");
     }
 }

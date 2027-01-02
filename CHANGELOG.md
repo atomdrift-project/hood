@@ -2,6 +2,23 @@
 
 All notable changes to hood. Versions follow [semantic versioning](https://semver.org/spec/v2.0.0.html).
 
+## 1.6.0 (2027-01-02)
+
+### Features
+
+- Commands you type now end with one line saying what was checked and whether it was clean; `HOOD_QUIET=1` silences it.
+- Blocks and warnings now show the file and source line each rule matched, whenever local analysis made the call.
+- Suspicious downloads that are let through now get a plain warning explaining why, instead of a panel resembling a block.
+- Hood now admits when it is the one holding up your command to download rules or models.
+- `hood install` now lists what it protects, the one step left, and how to bypass or remove it.
+- Text compressed into a PNG's `zTXt` chunks is now read, so zipping a script no longer hides it.
+
+### Fixes
+
+- Linux builds for LoongArch and little-endian POWER are back; 1.5.0 shipped without either because LLVM choked on them.
+- Gzip layers inside archives now take their contents' verdict; the model once condemned a container image over the wrapping.
+- Warnings from hood's libraries now carry hood's name, instead of looking like complaints from the tool you ran.
+
 ## 1.5.0 (2027-01-01)
 
 ### Features

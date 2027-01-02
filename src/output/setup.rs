@@ -2,9 +2,8 @@
 //! the one thing left to do.
 
 use std::fmt::Write as _;
-use std::io::{self, Write as _};
 
-use super::{Palette, columns, fg, fg_bold, sanitize, without_escapes, wrap};
+use super::{Palette, columns, fg, fg_bold, print, sanitize, wrap};
 use crate::install::InstallReport;
 
 /// The widest the list of commands is drawn.
@@ -25,26 +24,13 @@ pub(crate) enum NextStep {
 /// Report an install. Each hint is a label and the command it describes.
 pub(crate) fn emit_installed(report: &InstallReport, next: &NextStep, hints: &[(&str, String)]) {
     let width = columns().saturating_sub(4).min(LIST_WIDTH);
-    emit(|c| installed(c, report, next, hints, width));
+    print(|c| installed(c, report, next, hints, width));
 }
 
 /// Print one more hint under those of [`emit_installed`].
 #[cfg(unix)]
 pub(crate) fn emit_hint(label: &str, command: &str) {
-    emit(|c| hint(c, label, command));
-}
-
-/// Write to stderr, in color only on a terminal. Write errors are dropped:
-/// the install itself is already done.
-fn emit(render: impl FnOnce(Palette) -> String) {
-    let text = render(Palette::from(scan::output::detect_theme()));
-    let mut stderr = io::stderr().lock();
-    let text = if io::IsTerminal::is_terminal(&stderr) {
-        text
-    } else {
-        without_escapes(&text)
-    };
-    drop(stderr.write_all(text.as_bytes()));
+    print(|c| hint(c, label, command));
 }
 
 fn installed(
@@ -142,6 +128,7 @@ fn hint(c: Palette, label: &str, command: &str) -> String {
 mod tests {
     use std::path::PathBuf;
 
+    use super::super::without_escapes;
     use super::*;
 
     fn plain(report: &InstallReport, next: &NextStep) -> String {

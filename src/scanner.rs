@@ -8,12 +8,12 @@
 //! is requested, and local analysis starts beside a lookup that has not
 //! answered within `HEDGE` of the download finishing.
 
-use std::io::{IsTerminal as _, Read as _};
+use std::io::{Read as _, Write as _};
 use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::time::Duration;
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use bytes::Bytes;
@@ -25,6 +25,8 @@ use scan::model::{Classification, FprSelection, Level};
 use tokio::sync::OnceCell;
 
 use crate::beamline;
+use crate::context;
+use crate::output::notice::{Mark, busy, say};
 use crate::output::{Disposition, ShownUrl};
 use crate::verdict_cache::VerdictCache;
 
@@ -232,7 +234,9 @@ pub struct AtomScanner {
     remote: Option<beamline::Client>,
     policy: ScanPolicy,
     invocation: Option<String>,
-    status: Option<Arc<ScanStats>>,
+    stats: ScanStats,
+    /// Whether each pass is shown as it happens, as `HOOD_VERBOSE=1` asks.
+    show_passes: bool,
     bloom: OnceCell<Option<Lookup>>,
     /// Passes of earlier local analyses; holds `None` when none may be kept.
     verdicts: OnceCell<Option<Arc<VerdictCache>>>,
@@ -241,9 +245,14 @@ pub struct AtomScanner {
     hedge: Duration,
 }
 
-/// Thread-safe counters used to summarize a verbose Hood run.
+/// Thread-safe counters behind the receipt of a Hood run.
 #[derive(Debug, Default)]
 pub struct ScanStats {
+    /// What was judged first, which names a run that judged nothing else.
+    first: OnceLock<String>,
+    clock: Mutex<Clock>,
+    files: AtomicU64,
+    known_good: AtomicU64,
     passed: AtomicU64,
     suspicious_blocked: AtomicU64,
     suspicious_forwarded: AtomicU64,
@@ -253,9 +262,43 @@ pub struct ScanStats {
     errors_forwarded: AtomicU64,
 }
 
+/// The time during which anything was being judged. Downloads are judged side
+/// by side, so adding up each one's time would overstate the wait.
+#[derive(Debug, Default)]
+struct Clock {
+    /// How many are being judged, and since when any has been.
+    active: usize,
+    since: Option<Instant>,
+    /// Earlier such stretches.
+    total: Duration,
+}
+
+/// Runs a [`ScanStats`] clock until dropped.
+struct Judging<'a>(&'a ScanStats);
+
+impl Drop for Judging<'_> {
+    fn drop(&mut self) {
+        let mut clock = self.0.clock();
+        clock.active -= 1;
+        if clock.active == 0
+            && let Some(since) = clock.since.take()
+        {
+            clock.total += since.elapsed();
+        }
+    }
+}
+
 /// Stable snapshot of assessment outcomes in one Hood invocation.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ScanSummary {
+    /// The URL or path of what was judged first.
+    pub first: Option<String>,
+    /// How long Hood was judging anything.
+    pub elapsed: Duration,
+    /// How many of the total were files already on disk, not downloads.
+    pub files: u64,
+    /// How many of `passed` the local filters knew, and nothing had to scan.
+    pub known_good: u64,
     /// Downloads classified as benign.
     pub passed: u64,
     /// Suspicious downloads withheld by policy.
@@ -275,7 +318,7 @@ pub struct ScanSummary {
 impl ScanSummary {
     /// Total number of downloads assessed.
     #[must_use]
-    pub const fn total(self) -> u64 {
+    pub const fn total(&self) -> u64 {
         self.passed
             + self.suspicious_blocked
             + self.suspicious_forwarded
@@ -287,12 +330,32 @@ impl ScanSummary {
 
     /// Total number of downloads Hood withheld.
     #[must_use]
-    pub const fn blocked(self) -> u64 {
+    pub const fn blocked(&self) -> u64 {
         self.suspicious_blocked + self.hostile_blocked + self.errors_blocked
     }
 }
 
 impl ScanStats {
+    fn clock(&self) -> MutexGuard<'_, Clock> {
+        self.clock.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Time the judging of `url` until the result is dropped.
+    fn judging(&self, url: &str) -> Judging<'_> {
+        self.first.get_or_init(|| url.to_owned());
+        let mut clock = self.clock();
+        clock.active += 1;
+        clock.since.get_or_insert_with(Instant::now);
+        drop(clock);
+        Judging(self)
+    }
+
+    /// Count something that reached the user without being scanned.
+    pub fn record_unscanned(&self, url: &str) {
+        self.first.get_or_init(|| url.to_owned());
+        self.record_error(Disposition::Forwarded);
+    }
+
     fn record(&self, classification: Classification, disposition: Disposition) {
         let counter = match (classification, disposition) {
             (Classification::Benign, _) => &self.passed,
@@ -321,6 +384,10 @@ impl ScanStats {
     #[must_use]
     pub fn snapshot(&self) -> ScanSummary {
         ScanSummary {
+            first: self.first.get().cloned(),
+            elapsed: self.clock().total,
+            files: self.files.load(Ordering::Relaxed),
+            known_good: self.known_good.load(Ordering::Relaxed),
             passed: self.passed.load(Ordering::Relaxed),
             suspicious_blocked: self.suspicious_blocked.load(Ordering::Relaxed),
             suspicious_forwarded: self.suspicious_forwarded.load(Ordering::Relaxed),
@@ -351,13 +418,9 @@ impl AtomScanner {
     /// stderr panel so they can copy/paste a working command. `None` leaves the
     /// hint out, for a scan that stands between the user and nothing.
     ///
-    /// `status`, when present, collects counters for verbose status reporting.
+    /// `show_passes` prints a line for each download that passes.
     #[must_use]
-    pub fn new(
-        policy: ScanPolicy,
-        invocation: Option<String>,
-        status: Option<Arc<ScanStats>>,
-    ) -> Self {
+    pub fn new(policy: ScanPolicy, invocation: Option<String>, show_passes: bool) -> Self {
         let remote = if options().local {
             tracing::info!("--local: not asking Beamline");
             None
@@ -377,11 +440,17 @@ impl AtomScanner {
             remote,
             policy,
             invocation,
-            status,
+            stats: ScanStats::default(),
+            show_passes,
             bloom: OnceCell::new(),
             verdicts: OnceCell::new(),
             hedge: HEDGE,
         }
+    }
+
+    /// What has been judged so far.
+    pub const fn stats(&self) -> &ScanStats {
+        &self.stats
     }
 
     async fn bloom(&self) -> Option<&Lookup> {
@@ -478,10 +547,13 @@ impl AtomScanner {
     /// forwarded; whoever names a file is asking for an answer, and "allow"
     /// would be a wrong one.
     pub async fn scan_path(&self, path: &Path) -> Result<Verdict> {
+        self.stats.files.fetch_add(1, Ordering::Relaxed);
         let file = path.to_owned();
         let (sha256, len) = tokio::task::spawn_blocking(move || hash_file(&file))
             .await
-            .context("hash file task")??;
+            .context("hash file task")
+            .flatten()
+            .inspect_err(|_| self.stats.record_error(Disposition::Forwarded))?;
         let disclosure = if len < MIN_LOOKUP_BYTES as u64 {
             Disclosure::Nothing
         } else {
@@ -498,7 +570,10 @@ impl AtomScanner {
                 self.analyzer_unavailable(&name, &error);
                 Err(anyhow::anyhow!("local analysis is unavailable"))
             }
-            Err(LocalError::Scan(error)) => Err(error),
+            Err(LocalError::Scan(error)) => {
+                self.stats.record_error(Disposition::Forwarded);
+                Err(error)
+            }
         }
     }
 
@@ -515,8 +590,9 @@ impl AtomScanner {
         job: F,
     ) -> std::result::Result<Verdict, LocalError>
     where
-        F: FnOnce(&Analyzer) -> Result<ScanResult> + Send + 'static,
+        F: FnOnce(&Analyzer) -> Result<Analysis> + Send + 'static,
     {
+        let _judging = self.stats.judging(url);
         // Bloom revocations must take precedence over even a fresh benign cache entry.
         let mut sighting = None;
         if let Some(lookup) = self.bloom().await {
@@ -580,7 +656,7 @@ impl AtomScanner {
                     // A pass needs no second opinion. A block or a failure
                     // waits for the one already asked for, which may clear
                     // it, and otherwise explains it.
-                    let passed = matches!(&result, Ok(r) if r.classification == Classification::Benign);
+                    let passed = matches!(&result, Ok(r) if r.result.classification == Classification::Benign);
                     let answer = if passed {
                         ControlFlow::Continue(None)
                     } else {
@@ -596,7 +672,7 @@ impl AtomScanner {
         };
         // scan keeps only a finished analysis, so one it has replayed is one
         // that no deadline cut short: a pass that will be the same next time.
-        if let (Some(verdicts), Ok(result)) = (verdicts, &result)
+        if let (Some(verdicts), Ok(Analysis { result, .. })) = (verdicts, &result)
             && result.classification == Classification::Benign
             && result.analysis_cached
         {
@@ -650,9 +726,7 @@ impl AtomScanner {
             verdict = crate::output::classification_label(classification),
             "Beamline verdict"
         );
-        if let Some(status) = &self.status {
-            status.record(classification, disposition);
-        }
+        self.stats.record(classification, disposition);
         if classification != Classification::Benign {
             crate::output::emit(&crate::output::Panel {
                 classification,
@@ -665,7 +739,7 @@ impl AtomScanner {
                 sighting,
                 invocation: self.invocation.as_deref(),
             });
-        } else if self.status.is_some() {
+        } else if self.show_passes {
             crate::output::emit_pass(url, None);
         }
         Some(verdict)
@@ -710,16 +784,17 @@ impl AtomScanner {
     }
 
     /// Run `job` on the local analyzer, off the async runtime.
-    async fn analyze<F>(&self, job: F) -> std::result::Result<ScanResult, LocalError>
+    async fn analyze<F>(&self, job: F) -> std::result::Result<Analysis, LocalError>
     where
-        F: FnOnce(&Analyzer) -> Result<ScanResult> + Send + 'static,
+        F: FnOnce(&Analyzer) -> Result<Analysis> + Send + 'static,
     {
         let analyzer = self.analyzer().await.map_err(LocalError::Unavailable)?;
-        let result = tokio::task::spawn_blocking(move || job(&analyzer))
+        let analysis = tokio::task::spawn_blocking(move || job(&analyzer))
             .await
             .context("scan task join")
             .flatten()
             .map_err(LocalError::Scan)?;
+        let result = &analysis.result;
         if !result.probability.is_finite()
             || !(0.0..=1.0).contains(&result.probability)
             || !result.threshold.is_finite()
@@ -731,13 +806,14 @@ impl AtomScanner {
                 result.threshold,
             )));
         }
-        Ok(result)
+        Ok(analysis)
     }
 
     /// Count and show a pass by local analysis, now or remembered.
     fn pass(&self, url: &str, probability: f32) -> Verdict {
-        if let Some(status) = &self.status {
-            status.record(Classification::Benign, Disposition::Forwarded);
+        self.stats
+            .record(Classification::Benign, Disposition::Forwarded);
+        if self.show_passes {
             crate::output::emit_pass(url, Some(probability));
         }
         Verdict::Allow
@@ -771,14 +847,13 @@ impl AtomScanner {
                 invocation: self.invocation.as_deref(),
             });
         }
-        if let Some(status) = &self.status {
-            let classification = if known_bad {
-                Classification::Hostile
-            } else {
-                Classification::Benign
-            };
-            status.record(classification, verdict.disposition());
-        }
+        let classification = if known_bad {
+            Classification::Hostile
+        } else {
+            self.stats.known_good.fetch_add(1, Ordering::Relaxed);
+            Classification::Benign
+        };
+        self.stats.record(classification, verdict.disposition());
         verdict
     }
 
@@ -825,7 +900,7 @@ impl AtomScanner {
         &self,
         url: &str,
         digest: &str,
-        result: &ScanResult,
+        Analysis { result, places }: &Analysis,
         record: Option<&beamline::Assessment>,
         sighting: Option<crate::output::Sighting>,
     ) -> Verdict {
@@ -853,9 +928,7 @@ impl AtomScanner {
             ?sighting,
             "local verdict"
         );
-        if let Some(status) = &self.status {
-            status.record(result.classification, disposition);
-        }
+        self.stats.record(result.classification, disposition);
         // `top_findings` is already deduped, ranked strongest-first, and
         // capped at 5 by the engine; the panel shows the leading few.
         let reasons = result.reasons.get(..3).unwrap_or(&result.reasons);
@@ -870,6 +943,7 @@ impl AtomScanner {
                 level: result.level,
                 default_fpr,
                 traits: &result.top_findings,
+                places,
                 reasons,
             },
             beamline: record,
@@ -890,9 +964,7 @@ impl AtomScanner {
             url = %ShownUrl(url),
             "local analyzer unavailable; forwarding without local analysis"
         );
-        if let Some(status) = &self.status {
-            status.record_error(Disposition::Forwarded);
-        }
+        self.stats.record_unscanned(url);
         if !self.analyzer_warned.swap(true, Ordering::Relaxed) {
             crate::output::emit_analyzer_unavailable(error);
         }
@@ -906,14 +978,18 @@ impl AtomScanner {
     /// client's to reject, and it should see exactly what the server sent.
     fn scan_error(&self, url: &str, error: &str) -> Verdict {
         tracing::debug!(url = %ShownUrl(url), error, "could not scan; forwarding");
-        if let Some(status) = &self.status {
-            status.record_error(Disposition::Forwarded);
-        }
+        self.stats.record_unscanned(url);
         Verdict::Allow
     }
 }
 
-/// Why local analysis could not produce a [`ScanResult`].
+/// A finished local analysis, and where its leading rules matched.
+struct Analysis {
+    result: ScanResult,
+    places: Vec<context::Place>,
+}
+
+/// Why local analysis could not produce an [`Analysis`].
 enum LocalError {
     /// The local analyzer (models or rules) could not be loaded for this run.
     Unavailable(String),
@@ -1016,6 +1092,10 @@ pub fn prepare() {
     // Before anything resolves a rules tree: this host's feed.
     activate_feed(refresh);
     // What the refresh did not install: it was skipped, or already tried today.
+    // scan and cleave announce these downloads themselves, but not for whom.
+    if scan::models_repo::install_target().is_ok_and(|dir| !dir.exists()) {
+        say(Mark::Busy, "first run: installing models");
+    }
     // `SCAN_MODELS_DIR` names models scan uses as they are, never fetching.
     if let Err(error) = scan::models_repo::ensure_model_dir() {
         tracing::warn!(error = %format!("{error:#}"), "model install failed before the command started");
@@ -1029,11 +1109,11 @@ pub fn prepare() {
 fn install_traits() {
     let explicit = std::env::var_os("CLEAVE_TRAITS_DIR").is_some_and(|dir| !dir.is_empty());
     // Rules an older hood installed count: cleave repacks them offline.
-    if !explicit
-        && !cleave::traits_repo::has_installed(cleave::feed::current())
-        && let Err(error) = cleave::traits_repo::resolve_and_ensure()
-    {
-        tracing::warn!(error = %format!("{error:#}"), "rules install failed before the command started");
+    if !explicit && !cleave::traits_repo::has_installed(cleave::feed::current()) {
+        say(Mark::Busy, "first run: installing rules");
+        if let Err(error) = cleave::traits_repo::resolve_and_ensure() {
+            tracing::warn!(error = %format!("{error:#}"), "rules install failed before the command started");
+        }
     }
     scan::traits_repo::prepare_runtime_env();
 }
@@ -1067,7 +1147,7 @@ fn options() -> Options {
 ///
 /// The first call decides for the whole run. `refresh` says whether it also
 /// brings every rule source up to date, as an atomscan scan does: at most once
-/// a day, behind one status line on a terminal and silently elsewhere.
+/// a day, behind hood's own status line on a terminal and silently elsewhere.
 ///
 /// A named paid feed with no login asks for one on a terminal. A refused
 /// token is a warning, never a failed install: a billing problem must not
@@ -1085,11 +1165,12 @@ fn activate_feed(refresh: Refresh) {
         // so it runs before the installed tree is checked. It fails only when
         // a feed named with `--feed` is refused; one chosen by `auto` falls
         // back by itself, and a network failure leaves the installed rules.
-        if let Err(error) = scan::auto_update::refresh_if_stale(
-            refresh,
-            scan::Mode::default(),
-            std::io::stderr().is_terminal(),
-        ) {
+        // Told there is no terminal, scan draws nothing: its own line would
+        // not say that hood is why `git` has stopped to download rules.
+        let refreshed = busy("rules", "updating", || {
+            scan::auto_update::refresh_if_stale(refresh, scan::Mode::default(), false)
+        });
+        if let Err(error) = refreshed {
             tracing::warn!(error = %format!("{error:#}"), "feed refused; checking with installed or open-source rules");
         }
         installed_or_open_source();
@@ -1197,14 +1278,16 @@ fn untyped_alias(path: &Path) -> Result<tempfile::TempDir> {
 fn scan_file_job(
     path: PathBuf,
     name: String,
-) -> impl FnOnce(&Analyzer) -> Result<ScanResult> + Send + 'static {
+) -> impl FnOnce(&Analyzer) -> Result<Analysis> + Send + 'static {
     move |analyzer| {
-        analyzer.scan_file(&path, &name).or_else(|typed| {
+        let result = analyzer.scan_file(&path, &name).or_else(|typed| {
             let untyped = untyped_alias(&path).with_context(|| format!("{typed:#}"))?;
             analyzer
                 .scan_file(&untyped.path().join(UNTYPED_NAME), &name)
                 .with_context(|| format!("{typed:#}"))
-        })
+        })?;
+        let places = context::places(&path, &result);
+        Ok(Analysis { result, places })
     }
 }
 
@@ -1256,11 +1339,27 @@ impl Scanner for AtomScanner {
         };
         let name = url.clone();
         self.decide(&url, disclosure, early, &sha256, move |analyzer| {
-            analyzer.scan_bytes(body.to_vec(), &name).or_else(|typed| {
+            let result = analyzer.scan_bytes(body.to_vec(), &name).or_else(|typed| {
                 analyzer
-                    .scan_bytes(body.into(), UNTYPED_NAME)
+                    .scan_bytes(body.to_vec(), UNTYPED_NAME)
                     .with_context(|| format!("{typed:#}"))
-            })
+            })?;
+            let places = if result.classification == Classification::Benign {
+                Vec::new()
+            } else {
+                // Archives are read from disk. The verdict stands without
+                // its lines, should there be no room to write this one.
+                tempfile::NamedTempFile::new()
+                    .and_then(|mut file| file.write_all(&body).map(|()| file))
+                    .map_or_else(
+                        |error| {
+                            tracing::debug!(%error, "no source lines for this verdict");
+                            Vec::new()
+                        },
+                        |file| context::places(file.path(), &result),
+                    )
+            };
+            Ok(Analysis { result, places })
         })
         .await
         .unwrap_or_else(|error| self.forward_unjudged(&url, error))
@@ -1285,6 +1384,7 @@ impl Scanner for AtomScanner {
     /// The panel says plainly that it went unscanned.
     fn scan_limit(&self, url: &str, limit: u64, size: Option<u64>) -> Verdict {
         tracing::debug!(url = %crate::output::ShownUrl(url), limit, size, "over inspection limit");
+        self.stats.record_unscanned(url);
         crate::output::emit_unscanned(&crate::output::UnscannedPanel { url, size, limit });
         Verdict::Allow
     }
@@ -1344,6 +1444,23 @@ mod tests {
                 ..ScanSummary::default()
             }
         );
+    }
+
+    #[test]
+    fn overlapping_scans_are_timed_once() {
+        let stats = ScanStats::default();
+        let started = Instant::now();
+        let first = stats.judging("https://x/a");
+        let second = stats.judging("https://x/b");
+        std::thread::sleep(Duration::from_millis(20));
+        drop(first);
+        assert_eq!(stats.snapshot().elapsed, Duration::ZERO, "still judging");
+        drop(second);
+        let wall = started.elapsed();
+        let summary = stats.snapshot();
+        assert!(summary.elapsed >= Duration::from_millis(20), "{summary:?}");
+        assert!(summary.elapsed <= wall, "{summary:?} in {wall:?}");
+        assert_eq!(summary.first.as_deref(), Some("https://x/a"));
     }
 
     // ----- bloom gate ------------------------------------------------------
@@ -1545,7 +1662,8 @@ mod tests {
             remote,
             policy,
             invocation: Some(String::new()),
-            status: Some(Arc::new(ScanStats::default())),
+            stats: ScanStats::default(),
+            show_passes: false,
             bloom: OnceCell::new_with(Some(bloom)),
             verdicts: OnceCell::new_with(Some(None)),
             // Beamline is given all the time it needs, so that whether local
@@ -1792,7 +1910,7 @@ mod tests {
         assert_eq!(verdict, Verdict::Allow);
         assert!(matches!(scanner.analyzer.get(), Some(Err(_))));
         assert!(scanner.analyzer_warned.load(Ordering::Relaxed));
-        let summary = scanner.status.as_ref().unwrap().snapshot();
+        let summary = scanner.stats.snapshot();
         assert_eq!(summary.total(), 1);
         assert_eq!(summary.errors_forwarded, 1);
         assert_eq!(summary.suspicious_blocked, 0);
@@ -2015,7 +2133,7 @@ mod tests {
             Verdict::Block(BlockReason::KnownBad(hex(&sha_of(bad_body))))
         );
 
-        let summary = scanner.status.as_ref().unwrap().snapshot();
+        let summary = scanner.stats.snapshot();
         assert_eq!(summary.errors_forwarded, 4);
         assert_eq!(summary.errors_blocked, 0);
         assert_eq!(summary.hostile_blocked, 1);
@@ -2038,7 +2156,7 @@ mod tests {
                 Verdict::Allow
             );
             assert!(!scanner.analyzer_warned.load(Ordering::Relaxed));
-            let summary = scanner.status.as_ref().unwrap().snapshot();
+            let summary = scanner.stats.snapshot();
             assert_eq!(summary.errors_forwarded, 1);
             assert_eq!(summary.blocked(), 0);
         }

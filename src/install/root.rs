@@ -241,8 +241,8 @@ pub(super) fn install(force: bool, tool: Option<Tool>) -> Result<()> {
     pruned?;
     let remove = format!("{} uninstall --user root", shell_path(&exe));
     let hints = [
-        ("Bypass once", format!("HOOD_BYPASS=3 {first} …")),
-        ("or use exact path", format!("{} …", shell_path(real))),
+        ("Bypass once", format!("HOOD_BYPASS=3 {first} ...")),
+        ("or use exact path", format!("{} ...", shell_path(real))),
         ("Remove one wrapper", format!("{remove} --command {first}")),
         ("Remove all wrappers", remove),
     ];

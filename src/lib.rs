@@ -19,6 +19,7 @@ pub(crate) mod apt_hook;
 pub(crate) mod beamline;
 pub(crate) mod beamline_cache;
 pub(crate) mod ca;
+pub(crate) mod context;
 pub(crate) mod git_fetch;
 pub mod go_bridge;
 pub mod install;

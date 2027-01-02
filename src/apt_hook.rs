@@ -19,6 +19,7 @@ use std::process::Command;
 
 use anyhow::{Context, Result, bail};
 
+use crate::output::notice::{Mark, say};
 use crate::output::setup::emit_hint;
 
 /// What apt runs; see the file.
@@ -90,7 +91,10 @@ pub(crate) fn install() -> Result<()> {
     }
     let paths = Paths::under(Path::new("/"));
     install_files(&paths, &hood_bin)?;
-    eprintln!("hood: downloading the rules root will check packages with");
+    say(
+        Mark::Busy,
+        "downloading the rules root will check packages with",
+    );
     let status = Command::new(paths.hood())
         .args(["rules", "update"])
         .env_clear()
@@ -120,11 +124,14 @@ pub(crate) fn install() -> Result<()> {
         fs::remove_file(&paths.conf).with_context(|| format!("remove {}", paths.conf.display()))?;
         bail!("apt does not accept the hook's configuration; apt is unchanged");
     }
-    eprintln!(
-        "hood now checks every package before apt installs it.\n  \
-         Skip it once as root: HOOD_BYPASS=3 apt install <package>\n  \
-         Remove it: hood uninstall --apt (or remove {} as root)",
-        paths.conf.display()
+    say(
+        Mark::Done,
+        &format!(
+            "APT check installed: every package is scanned before apt installs it\n   \
+             Skip it once as root: HOOD_BYPASS=3 apt install <package>\n   \
+             Remove it: hood uninstall --apt (or remove {} as root)",
+            paths.conf.display()
+        ),
     );
     Ok(())
 }
@@ -140,7 +147,7 @@ pub(crate) fn uninstall() -> Result<()> {
         .iter()
         .any(|path| path.exists())
     {
-        eprintln!("hood: there is no apt check to remove");
+        say(Mark::Done, "there is no APT check to remove");
         return Ok(());
     }
     if !is_root() {
@@ -150,7 +157,7 @@ pub(crate) fn uninstall() -> Result<()> {
         );
     }
     remove_files(&paths, crate::install::root_wrappers_run(&paths.hood()))?;
-    eprintln!("hood no longer checks packages apt installs.");
+    say(Mark::Done, "APT check removed");
     Ok(())
 }
 
@@ -169,7 +176,7 @@ pub(crate) fn offer() {
         if current.unwrap_or(false) {
             return;
         }
-        eprintln!("Updating Hood's APT check requires root.");
+        say(Mark::Busy, "updating the APT check, which needs root");
         true
     } else {
         std::io::stdin().is_terminal() && std::io::stderr().is_terminal() && ask()
@@ -177,7 +184,10 @@ pub(crate) fn offer() {
     if !wanted {
         emit_hint("Protect APT", "hood install --apt");
     } else if let Err(error) = install() {
-        eprintln!("hood: {error:#}\nTo try again: hood install --apt");
+        say(
+            Mark::Fail,
+            &format!("{error:#}\n   To try again: hood install --apt"),
+        );
     }
 }
 
@@ -186,8 +196,11 @@ pub(crate) fn uninstall_if_present() {
     if Paths::under(Path::new("/")).conf.exists()
         && let Err(error) = uninstall()
     {
-        eprintln!(
-            "hood: {error:#}\nTo disable the APT check, remove /etc/apt/apt.conf.d/50hood as root."
+        say(
+            Mark::Fail,
+            &format!(
+                "{error:#}\n   To disable the APT check, remove /etc/apt/apt.conf.d/50hood as root."
+            ),
         );
     }
 }

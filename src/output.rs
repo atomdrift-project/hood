@@ -15,8 +15,11 @@ use scan::engine::{Reason, TopFinding};
 use scan::model::{Classification, Level};
 use scan::output::Theme;
 
+use crate::context::{MAX_EVIDENCE, Place};
 use crate::scanner::ScanPolicy;
 
+pub mod notice;
+pub mod receipt;
 pub(crate) mod setup;
 
 /// Truecolor RGB triple.
@@ -93,7 +96,7 @@ impl Disposition {
     const fn header(self) -> &'static str {
         match self {
             Self::Blocked => "BLOCKED",
-            Self::Forwarded => "FORWARDED",
+            Self::Forwarded => "ALLOWED",
         }
     }
 }
@@ -117,6 +120,19 @@ fn to_stderr(
         plain(&mut stderr)
     };
     drop(written);
+}
+
+/// Write what `render` paints to stderr, without its colors unless that is a
+/// terminal. Write errors are dropped, as in [`to_stderr`].
+fn print(render: impl FnOnce(Palette) -> String) {
+    let text = render(Palette::from(scan::output::detect_theme()));
+    let mut stderr = io::stderr().lock();
+    let text = if stderr.is_terminal() {
+        text
+    } else {
+        without_escapes(&text)
+    };
+    drop(stderr.write_all(text.as_bytes()));
 }
 
 /// The width of the terminal stderr writes to. Not stdout's: under
@@ -247,76 +263,23 @@ pub fn emit_pass(url: &str, probability: Option<f32>) {
     ));
 }
 
-/// Emit one aggregate line when a verbose invocation scanned multiple downloads.
-pub fn emit_scan_summary(summary: crate::scanner::ScanSummary) {
-    let Some(line) = format_scan_summary(summary) else {
-        return;
-    };
-    let mut stderr = std::io::stderr().lock();
-    drop(writeln!(stderr, "{line}"));
-}
-
-fn format_scan_summary(summary: crate::scanner::ScanSummary) -> Option<String> {
-    if summary.total() <= 1 {
-        return None;
-    }
-    let suspicious = summary.suspicious_blocked + summary.suspicious_forwarded;
-    let hostile = summary.hostile_blocked + summary.hostile_forwarded;
-    let errors = summary.errors_blocked + summary.errors_forwarded;
-    let marker = if summary.blocked() > 0 || hostile > 0 {
-        "🛑"
-    } else if suspicious > 0 || errors > 0 {
-        "⚠️"
-    } else {
-        "✅"
-    };
-    let mut line = format!(
-        "{marker} Atomdrift Hood scanned {} downloads — {} passed, {suspicious} suspicious, {hostile} high risk",
-        summary.total(),
-        summary.passed,
-    );
-    if errors > 0 {
-        let _ = write!(line, ", {errors} scan errors");
-    }
-    if summary.blocked() > 0 {
-        let _ = write!(line, " — {} blocked", summary.blocked());
-    }
-    Some(line)
-}
-
 /// Say that `hood scan` could not judge the file at `path`, and why.
 pub fn emit_unchecked(path: &std::path::Path, error: &str) {
     let path = path.to_string_lossy();
-    let mut stderr = io::stderr().lock();
-    drop(writeln!(
-        stderr,
-        "hood: could not check {}: {}",
-        sanitize(&path),
-        sanitize(error)
-    ));
-}
-
-/// Say, on a terminal, why git has gone quiet: a large repository is held for
-/// as long as it takes to download whole and scan, its progress reports with it.
-pub(crate) fn emit_holding(url: &str) {
-    let mut stderr = io::stderr().lock();
-    if stderr.is_terminal() {
-        drop(writeln!(
-            stderr,
-            "hood: downloading and scanning {} before git sees it",
-            ShownUrl(url)
-        ));
-    }
+    notice::say(
+        notice::Mark::Warn,
+        &format!("could not check {}: {}", sanitize(&path), sanitize(error)),
+    );
 }
 
 /// The closing line of `hood scan`.
 pub fn emit_files_scanned(total: usize, blocked: usize, unchecked: usize) {
-    let mut stderr = io::stderr().lock();
-    drop(writeln!(
-        stderr,
-        "{}",
-        format_files_scanned(total, blocked, unchecked)
-    ));
+    let mark = match (blocked, unchecked) {
+        (0, 0) => notice::Mark::Done,
+        (0, _) => notice::Mark::Warn,
+        _ => notice::Mark::Fail,
+    };
+    notice::say(mark, &format_files_scanned(total, blocked, unchecked));
 }
 
 fn format_files_scanned(total: usize, blocked: usize, unchecked: usize) -> String {
@@ -326,7 +289,7 @@ fn format_files_scanned(total: usize, blocked: usize, unchecked: usize) -> Strin
         0 => "none blocked".to_owned(),
         n => format!("{n} blocked"),
     };
-    let mut line = format!("hood: {checked} {files} checked, {blocked}");
+    let mut line = format!("{checked} {files} checked, {blocked}");
     if unchecked > 0 {
         let _ = write!(line, "; {unchecked} could not be checked");
     }
@@ -335,9 +298,6 @@ fn format_files_scanned(total: usize, blocked: usize, unchecked: usize) -> Strin
 
 /// Public report page for a payload, keyed by its lower-hex SHA-256.
 const REPORT_URL: &str = "https://sha256.is/";
-
-/// Most evidence lines a panel shows.
-const MAX_EVIDENCE: usize = 3;
 
 /// What reached a verdict panel's classification.
 #[derive(Debug)]
@@ -354,6 +314,8 @@ pub(crate) enum Basis<'a> {
         default_fpr: Option<u16>,
         /// Top traits, strongest first.
         traits: &'a [TopFinding],
+        /// Where those matched.
+        places: &'a [Place],
         /// Top SHAP-ranked model features.
         reasons: &'a [Reason],
     },
@@ -414,6 +376,7 @@ struct Evidence<'a> {
     crit: cleave::Criticality,
     id: &'a str,
     desc: &'a str,
+    place: Option<&'a Place>,
 }
 
 impl<'a> Evidence<'a> {
@@ -511,13 +474,14 @@ impl Panel<'_> {
     /// local analysis decided, else Beamline's findings.
     fn evidence(&self) -> Vec<Evidence<'_>> {
         match (&self.basis, self.beamline) {
-            (Basis::Local { traits, .. }, _) => traits
+            (Basis::Local { traits, places, .. }, _) => traits
                 .iter()
                 .take(MAX_EVIDENCE)
                 .map(|t| Evidence {
                     crit: t.crit,
                     id: &t.id,
                     desc: &t.desc,
+                    place: places.iter().find(|place| place.id == t.id),
                 })
                 .collect(),
             (_, Some(assessment)) => assessment
@@ -529,6 +493,7 @@ impl Panel<'_> {
                     crit: f.criticality(),
                     id: &f.id,
                     desc: f.desc.as_deref().unwrap_or(""),
+                    place: None,
                 })
                 .collect(),
             (_, None) => Vec::new(),
@@ -557,7 +522,7 @@ impl Panel<'_> {
             .is_some_and(|command| command.contains("://"))
     }
 
-    /// How sure the headline is, `60% confidence`: the level local
+    /// How sure the headline is, `60%`: the level local
     /// analysis placed the bytes at, read as the confidence prism and atomscan
     /// show for it, calibrated against the bundle's recommended cutoff (scan's
     /// default for a bundle that names none). The raw model score is left to the log
@@ -573,13 +538,154 @@ impl Panel<'_> {
             return None;
         };
         let percent = scan::engine::level_confidence_for(level, default_fpr)?;
-        Some(format!("{percent}% confidence"))
+        Some(format!("{percent}%"))
     }
 }
 
-/// Render a verdict panel to stderr.
+/// Render a verdict to stderr: a block as a framed panel, a suspicious
+/// download that went through as a card.
 pub(crate) fn emit(panel: &Panel<'_>) {
+    let mut stderr = io::stderr().lock();
+    if stderr.is_terminal()
+        && panel.disposition == Disposition::Forwarded
+        && panel.classification == Classification::Suspicious
+    {
+        let mut card = Vec::new();
+        let c = Palette::from(scan::output::detect_theme());
+        drop(write_caution(&mut card, panel, c).and_then(|()| stderr.write_all(&card)));
+        return;
+    }
     to_stderr(|w, c| write_pretty(w, panel, c), |w| write_plain(w, panel));
+}
+
+/// A suspicious download that went through, as atomscan's card. Nothing was
+/// stopped, so it has neither a block's frame nor its bypass hint: it says why
+/// the download went through, and what to look at. It asks for a review before
+/// *use*, not before running: a package's install scripts run at once.
+fn write_caution<W: Write>(w: &mut W, p: &Panel<'_>, c: Palette) -> io::Result<()> {
+    const PAD: &str = "     ";
+    let name = if p.shows_url() {
+        ShownUrl(p.url).to_string()
+    } else {
+        artifact_label(p.url)
+    };
+    writeln!(
+        w,
+        "\n  {}  {} {} {}",
+        fg_bold(c.suspicious, "●"),
+        fg_bold(c.suspicious, "Careful!"),
+        fg_bold(c.text, &name),
+        fg(c.text, "looks suspicious."),
+    )?;
+    // Under a bypass, hood might have blocked this: only the default policy
+    // can say that it was not sure enough to.
+    let why = match (p.confidence(), p.policy) {
+        (Some(sure), ScanPolicy::Standard) => {
+            format!("We're {sure} confident it's malware: too low to block, so we let it through.")
+        }
+        (None, ScanPolicy::Standard) => {
+            "We're not confident enough to block it, so we let it through.".to_owned()
+        }
+        (Some(sure), policy) => format!(
+            "We're {sure} confident it's malware. Let through by {}.",
+            policy_tag(policy)
+        ),
+        (None, policy) => format!("Let through by {}.", policy_tag(policy)),
+    };
+    writeln!(w, "{PAD}{}", fg(c.text, &why))?;
+    let evidence = p.evidence();
+    if evidence.is_empty() && p.reason().is_none() {
+        writeln!(w, "{PAD}{}", fg(c.text, "Please review it before use."))?;
+    } else {
+        writeln!(w, "{PAD}{}\n", fg(c.text, "Please review it before use:"))?;
+    }
+    if let Some(reason) = p.reason() {
+        for line in wrap(&sanitize(reason), MIN_PANEL_WIDTH) {
+            writeln!(w, "{PAD}{}", fg(c.text, &line))?;
+        }
+    }
+    write_evidence(w, c, PAD, &evidence)?;
+    writeln!(w)?;
+    match p.report() {
+        Some(report) => write_report_link(w, c, PAD, &report)?,
+        None => writeln!(w, "{PAD}{}", fg(c.dim, p.sha256))?,
+    }
+    writeln!(w)
+}
+
+/// The rules behind a verdict, as atomscan shows them: each beneath the line
+/// it matched, under the file that holds it. A rule with no line of its own
+/// hangs with the others of its file; one with no file to name, as in a
+/// verdict from cloud analysis, stands alone.
+fn write_evidence<W: Write>(
+    w: &mut W,
+    c: Palette,
+    pad: &str,
+    evidence: &[Evidence<'_>],
+) -> io::Result<()> {
+    let digits = evidence
+        .iter()
+        .filter_map(|e| e.place?.line.as_ref())
+        .map(|(number, _)| number.to_string().len())
+        .fold(4, usize::max);
+    let (mut file, mut line) = ("", None);
+    for e in evidence {
+        let held_in = e.place.map_or("", |place| place.file.as_str());
+        if held_in != file {
+            if !held_in.is_empty() {
+                writeln!(w, "{pad}{}", fg(c.dim, &sanitize(held_in)))?;
+            }
+            (file, line) = (held_in, None);
+        }
+        // Rules that matched one line share it.
+        if let Some(at @ (number, text)) = e.place.and_then(|place| place.line.as_ref())
+            && line != Some(at)
+        {
+            writeln!(
+                w,
+                "{pad}{} {} {}",
+                fg(c.dim, &format!("{number:>digits$}")),
+                fg(c.chrome, "│"),
+                fg(c.text, &sanitize(text)),
+            )?;
+            line = Some(at);
+        }
+        let hang = if line.is_some() { digits + 1 } else { 0 };
+        let color = match e.crit {
+            cleave::Criticality::Hostile => c.hostile,
+            cleave::Criticality::Suspicious => c.suspicious,
+            cleave::Criticality::Notable => c.accent,
+            _ => c.dim,
+        };
+        let (namespace, name) = e.parts();
+        writeln!(
+            w,
+            "{pad}{:hang$}{} {}{}",
+            "",
+            fg(color, "╰"),
+            fg(c.dim, &sanitize(namespace)),
+            fg(color, &sanitize(name)),
+        )?;
+    }
+    Ok(())
+}
+
+/// A report page's address on a line of its own, without its scheme, so it
+/// fits 80 columns whole; underlined, so it still reads as a link. An OSC 8
+/// hyperlink keeps it clickable where terminals support one; elsewhere the
+/// text alone shows. `fg`'s reset ends the underline.
+fn write_report_link<W: Write>(
+    w: &mut W,
+    c: Palette,
+    indent: &str,
+    report: &str,
+) -> io::Result<()> {
+    let shown = report.strip_prefix("https://").unwrap_or(report);
+    writeln!(
+        w,
+        "{indent}\x1b]8;;{report}\x1b\\\x1b[4m{}\x1b]8;;\x1b\\",
+        fg(c.accent, shown)
+    )
 }
 
 fn write_pretty<W: Write>(w: &mut W, p: &Panel<'_>, c: Palette) -> io::Result<Heading> {
@@ -592,7 +698,7 @@ fn write_pretty<W: Write>(w: &mut W, p: &Panel<'_>, c: Palette) -> io::Result<He
     // analysis and threat feeds`.
     write!(w, "  {}", fg_bold(color, p.verdict()))?;
     if let Some(confidence) = p.confidence() {
-        write!(w, " {}", fg(color, &format!("({confidence})")))?;
+        write!(w, " {}", fg(color, &format!("({confidence} confidence)")))?;
     }
     let origins: Vec<&str> = p.origins().into_iter().map(Origin::name).collect();
     let origins = match origins.as_slice() {
@@ -609,8 +715,7 @@ fn write_pretty<W: Write>(w: &mut W, p: &Panel<'_>, c: Palette) -> io::Result<He
         writeln!(w, "  {}", fg(c.text, &ShownUrl(p.url).to_string()))?;
     }
 
-    // The detail rows lead with atomscan's markers: ⚡ for cloud analysis's
-    // word, severity dots for each piece of evidence.
+    // ⚡ leads cloud analysis's word, as in atomscan.
     let reason = p.reason();
     let evidence = p.evidence();
     if reason.is_some() || !evidence.is_empty() {
@@ -623,37 +728,13 @@ fn write_pretty<W: Write>(w: &mut W, p: &Panel<'_>, c: Palette) -> io::Result<He
             lead = rail("", 0);
         }
     }
-    for e in evidence {
-        let (dots, color) = match e.crit {
-            cleave::Criticality::Hostile => ("●●●", c.hostile),
-            cleave::Criticality::Suspicious => ("●●", c.suspicious),
-            cleave::Criticality::Notable => ("●", c.accent),
-            _ => ("·", c.dim),
-        };
-        let lead = rail(&fg(color, dots), dots.chars().count());
-        let (namespace, name) = e.parts();
-        writeln!(
-            w,
-            "  {lead}{}{}",
-            fg(c.dim, &sanitize(namespace)),
-            fg(c.text, &sanitize(name))
-        )?;
-    }
+    write_evidence(w, c, "  ", &evidence)?;
 
     writeln!(w)?;
     match p.report() {
-        // On a line of its own, without its scheme, so it fits 80 columns
-        // whole; underlined, so it still reads as a link. An OSC 8
-        // hyperlink keeps it clickable where terminals support one;
-        // elsewhere the text alone shows. `fg`'s reset ends the underline.
         Some(report) => {
-            let shown = report.strip_prefix("https://").unwrap_or(&report);
             writeln!(w, "  {}", fg(c.dim, "False positive? Request a rescan:"))?;
-            writeln!(
-                w,
-                "  \x1b]8;;{report}\x1b\\\x1b[4m{}\x1b]8;;\x1b\\",
-                fg(c.accent, shown)
-            )?;
+            write_report_link(w, c, "  ", &report)?;
         }
         None => writeln!(w, "  {} {}", fg(c.dim, "SHA-256:"), fg(c.text, p.sha256))?,
     }
@@ -717,12 +798,12 @@ fn wrap(text: &str, width: usize) -> Vec<String> {
 
 /// The closing line of a panel whose download went through anyway.
 fn write_allowed<W: Write>(w: &mut W, c: Palette, policy: ScanPolicy) -> io::Result<()> {
-    let policy = if policy == ScanPolicy::Standard {
-        "default policy"
-    } else {
-        policy_tag(policy)
-    };
-    writeln!(w, "  {} {}", fg(c.dim, "Allowed by"), fg(c.accent, policy))
+    writeln!(
+        w,
+        "  {} {}",
+        fg(c.dim, "Allowed by"),
+        fg(c.accent, policy_tag(policy))
+    )
 }
 
 /// The `instruction` line, then the command that follows it on its own line,
@@ -811,7 +892,7 @@ fn artifact_label(raw_url: &str) -> String {
     let mut chars = clean.chars();
     let short: String = chars.by_ref().take(80).collect();
     if chars.next().is_some() {
-        format!("{short}…")
+        format!("{short}...")
     } else {
         short
     }
@@ -1140,6 +1221,7 @@ mod tests {
                 level: Level::At(10),
                 default_fpr: None,
                 traits,
+                places: &[],
                 reasons: &[],
             },
             beamline: None,
@@ -1208,11 +1290,11 @@ mod tests {
         assert!(!s.contains("secret"), "{s}");
         // Descriptions read first; an id without one leads with its leaf.
         assert!(
-            s.contains("  ●●● Captures audio and video with ffmpeg"),
+            s.contains("  ╰ Captures audio and video with ffmpeg"),
             "{s}"
         );
         assert!(
-            s.contains("  ●●  objectives/credential-access/browser/firefox::go-multi-browser"),
+            s.contains("  ╰ objectives/credential-access/browser/firefox::go-multi-browser"),
             "{s}"
         );
         // Nothing Beamline knows: the bare hash, no report link, no ⚡.
@@ -1269,14 +1351,14 @@ mod tests {
             "{s}"
         );
         assert!(
-            s.contains("  ●●● anti-static/packer/upx/decompression-failed\n"),
+            s.contains("  ╰ anti-static/packer/upx/decompression-failed\n"),
             "{s}"
         );
         assert!(
-            s.contains("  ●●  objectives/anti-static/pack/detect::upx-marked"),
+            s.contains("  ╰ objectives/anti-static/pack/detect::upx-marked"),
             "{s}"
         );
-        assert!(s.contains("  ●   anti-static/packer/upx\n"), "{s}");
+        assert!(s.contains("  ╰ anti-static/packer/upx\n"), "{s}");
         assert!(
             s.contains("\n  HOOD_BYPASS=3 curl http://125.41.227.76:47512/i\n"),
             "{s}"
@@ -1352,7 +1434,7 @@ mod tests {
             )),
             "{s}"
         );
-        assert!(s.contains("  ●●● reads ~/.ssh\n"), "{s}");
+        assert!(s.contains("  ╰ reads ~/.ssh\n"), "{s}");
         assert!(plain(&p).contains(" origin=cloud-analysis "));
     }
 
@@ -1398,7 +1480,7 @@ mod tests {
             "{s}"
         );
         // Local analysis decided, so its traits are the evidence.
-        assert!(s.contains("●●● Runs bash"), "{s}");
+        assert!(s.contains("╰ Runs bash"), "{s}");
         assert!(!s.contains("intel/feed"), "{s}");
         assert!(
             plain(&p).contains(" origin=local-analysis,threat-feeds "),
@@ -1510,7 +1592,7 @@ mod tests {
         let reason_lines: Vec<&str> = s
             .lines()
             .skip_while(|l| !l.contains('⚡'))
-            .take_while(|l| !l.contains('●'))
+            .take_while(|l| !l.contains('╰'))
             .collect();
         assert!(reason_lines.len() > 1, "{s}");
         for line in &reason_lines[1..] {
@@ -1535,6 +1617,7 @@ mod tests {
                 level: Level::At(10),
                 default_fpr: None,
                 traits: &traits,
+                places: &[],
                 reasons: &reasons,
             },
             ..local(
@@ -1567,19 +1650,16 @@ mod tests {
     fn files_scanned_line_never_counts_an_unchecked_file_as_checked() {
         assert_eq!(
             format_files_scanned(1, 0, 0),
-            "hood: 1 file checked, none blocked"
+            "1 file checked, none blocked"
         );
-        assert_eq!(
-            format_files_scanned(3, 1, 0),
-            "hood: 3 files checked, 1 blocked"
-        );
+        assert_eq!(format_files_scanned(3, 1, 0), "3 files checked, 1 blocked");
         assert_eq!(
             format_files_scanned(3, 1, 1),
-            "hood: 2 files checked, 1 blocked; 1 could not be checked"
+            "2 files checked, 1 blocked; 1 could not be checked"
         );
         assert_eq!(
             format_files_scanned(1, 0, 1),
-            "hood: 0 files checked, none blocked; 1 could not be checked"
+            "0 files checked, none blocked; 1 could not be checked"
         );
     }
 
@@ -1588,30 +1668,6 @@ mod tests {
         assert_eq!(
             artifact_label("https://registry.example/pkg%20name.tgz?token=secret"),
             "pkg name.tgz"
-        );
-    }
-
-    #[test]
-    fn multi_download_summary_reports_outcomes_and_blocks() {
-        let summary = crate::scanner::ScanSummary {
-            passed: 8,
-            suspicious_blocked: 1,
-            suspicious_forwarded: 1,
-            hostile_blocked: 1,
-            ..crate::scanner::ScanSummary::default()
-        };
-        assert_eq!(
-            format_scan_summary(summary).as_deref(),
-            Some(
-                "🛑 Atomdrift Hood scanned 11 downloads — 8 passed, 2 suspicious, 1 high risk — 2 blocked"
-            )
-        );
-        assert!(
-            format_scan_summary(crate::scanner::ScanSummary {
-                passed: 1,
-                ..crate::scanner::ScanSummary::default()
-            })
-            .is_none()
         );
     }
 
@@ -1695,6 +1751,7 @@ mod tests {
                     level,
                     default_fpr,
                     traits: &[],
+                    places: &[],
                     reasons: &[],
                 },
                 ..local(
@@ -1717,19 +1774,38 @@ mod tests {
             Disposition::Forwarded,
             ScanPolicy::Bypass,
         ));
-        assert!(s.contains("FORWARDED"), "{s}");
+        assert!(s.contains("── Atomdrift Hood · ALLOWED ──"), "{s}");
+        assert!(s.contains("  Likely malware"), "{s}");
         assert!(s.contains("  Allowed by HOOD_BYPASS=3\n"), "{s}");
         assert!(!s.contains("To download anyway"), "{s}");
     }
 
+    fn places() -> [Place; 2] {
+        [("x::loader", 215), ("x::silent", 215)].map(|(id, line)| Place {
+            id: id.into(),
+            file: "skills/css/index.js".into(),
+            line: Some((line, "const v = TABLE[i] ^ \u{1b}[2J(i * 73);".into())),
+        })
+    }
+
+    /// A suspicious download that went through must not read as a block: it
+    /// says why it went through, and shows what to review.
     #[test]
-    fn default_policy_shows_suspicious_download_was_forwarded() {
-        let p = Panel {
+    fn allowed_suspicious_download_is_a_card() {
+        let traits = [
+            trait_("x::loader", cleave::Criticality::Hostile, "Packed loader"),
+            trait_("x::silent", cleave::Criticality::Suspicious, "Hides errors"),
+        ];
+        let places = places();
+        let mut p = Panel {
+            url: "https://github.com/acme/widgets",
+            invocation: Some("git clone https://github.com/acme/widgets"),
             basis: Basis::Local {
                 probability: 0.41,
                 level: Level::At(233),
                 default_fpr: Some(25),
-                traits: &[],
+                traits: &traits,
+                places: &places,
                 reasons: &[],
             },
             ..local(
@@ -1739,18 +1815,105 @@ mod tests {
                 ScanPolicy::default(),
             )
         };
-        let s = pretty(&p);
-        assert!(s.contains("FORWARDED"), "{s}");
-        assert!(s.contains("Possible malware (30% confidence)"), "{s}");
-        assert!(s.contains("Allowed by default policy"), "{s}");
-        assert!(!s.contains("HOOD_BYPASS"), "{s}");
+        let card = |p: &Panel<'_>| {
+            let mut out = Vec::new();
+            write_caution(&mut out, p, Palette::dark()).unwrap();
+            without_escapes(&String::from_utf8(out).unwrap())
+        };
+        // The source is the sample's: its escape does not reach the terminal.
+        assert_eq!(
+            card(&p),
+            format!(
+                "
+  ●  Careful! widgets looks suspicious.
+     We're 30% confident it's malware: too low to block, so we let it through.
+     Please review it before use:
+
+     skills/css/index.js
+      215 │ const v = TABLE[i] ^ \u{fffd}[2J(i * 73);
+          ╰ Packed loader
+          ╰ Hides errors
+
+     {SHA}
+
+"
+            )
+        );
+
+        // A command that does not say what it fetched: the card does.
+        p.invocation = Some("npm install");
+        assert!(card(&p).contains("Careful! https://github.com/acme/widgets looks"));
+        // Bytes Atomdrift has a record of link to it.
+        p.sighting = Some(Sighting::Lone);
+        assert!(card(&p).contains(&format!("\n     sha256.is/{SHA}\n")));
+        // Under a bypass, hood does not claim it would have let this through.
+        p.policy = ScanPolicy::AllowSuspicious;
+        assert!(
+            card(&p)
+                .contains("     We're 30% confident it's malware. Let through by HOOD_BYPASS=2.\n")
+        );
 
         let line = plain(&p);
         assert!(
             line.starts_with("hood forward verdict=suspicious "),
             "{line}"
         );
-        assert!(line.contains(" policy=default"), "{line}");
+        assert!(line.contains(" policy=HOOD_BYPASS=2"), "{line}");
+
+        // Cloud analysis alone gives neither a confidence nor a place.
+        let cloud = assessment(serde_json::json!({
+            "status": "analyzed", "severity": "suspicious", "sha256": SHA,
+            "findings": [{"id": "x::loader", "crit": 4, "desc": "Packed loader"}],
+        }));
+        p.basis = Basis::Beamline;
+        p.beamline = Some(&cloud);
+        p.policy = ScanPolicy::Standard;
+        let s = card(&p);
+        assert!(
+            s.contains("We're not confident enough to block it, so we let it through.\n"),
+            "{s}"
+        );
+        assert!(s.contains("before use:\n\n     ╰ Packed loader\n\n"), "{s}");
+    }
+
+    #[test]
+    fn block_shows_the_lines_its_rules_matched() {
+        let traits = [
+            trait_("x::loader", cleave::Criticality::Hostile, "Packed loader"),
+            trait_("x::silent", cleave::Criticality::Hostile, "Hides errors"),
+            trait_("x::whole", cleave::Criticality::Hostile, "Spans files"),
+        ];
+        let mut places = places();
+        places[1].line = None;
+        let p = Panel {
+            basis: Basis::Local {
+                probability: 0.9,
+                level: Level::At(10),
+                default_fpr: None,
+                traits: &traits,
+                places: &places,
+                reasons: &[],
+            },
+            ..local(
+                &[],
+                Classification::Hostile,
+                Disposition::Blocked,
+                ScanPolicy::Standard,
+            )
+        };
+        let s = pretty(&p);
+        assert!(
+            s.contains("\n\n  skills/css/index.js\n   215 │ const v = TABLE[i]"),
+            "{s}"
+        );
+        // A rule without a line hangs with its file's; one without a place
+        // does not claim the file.
+        assert!(
+            s.contains(
+                "\n       ╰ Packed loader\n       ╰ Hides errors\n  ╰ Spans files\n\n  SHA-256:"
+            ),
+            "{s}"
+        );
     }
 
     #[test]

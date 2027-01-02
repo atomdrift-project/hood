@@ -26,6 +26,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
 
+use crate::output::notice::{Mark, say};
 use crate::output::setup::{NextStep, emit_installed};
 use crate::tools::{Tool, resolve_binary_in_path, resolve_real_binary};
 
@@ -156,9 +157,9 @@ pub fn install_wrappers(force: bool, tool: Option<Tool>) -> Result<()> {
         hints.push((
             "Bypass once",
             if cfg!(windows) {
-                format!("$env:HOOD_BYPASS=3; {name} …; $env:HOOD_BYPASS=$null")
+                format!("$env:HOOD_BYPASS=3; {name} ...; $env:HOOD_BYPASS=$null")
             } else {
-                format!("HOOD_BYPASS=3 {name} …")
+                format!("HOOD_BYPASS=3 {name} ...")
             },
         ));
         if let Some(real) = resolve_real_binary(name, Some(&layout.shim_dir)) {
@@ -166,7 +167,7 @@ pub fn install_wrappers(force: bool, tool: Option<Tool>) -> Result<()> {
             let real = root::shell_path(&real);
             #[cfg(not(unix))]
             let real = format!("& {}", powershell_quote(&real.to_string_lossy()));
-            hints.push(("or use exact path", format!("{real} …")));
+            hints.push(("or use exact path", format!("{real} ...")));
         }
         hints.push((
             "Remove one wrapper",
@@ -312,7 +313,7 @@ fn install_profiles(layout: &Layout, hood_bin: &Path, report: &mut InstallReport
 /// Warn about each shell config hood would not edit; the user has to.
 fn print_untouched(untouched: &[(PathBuf, &str)]) {
     for (file, why) in untouched {
-        eprintln!("  left alone: {} — {why}", file.display());
+        say(Mark::Warn, &format!("left {} alone: {why}", file.display()));
     }
 }
 
@@ -356,9 +357,12 @@ fn warn_if_profiles_blocked() {
     let policy = String::from_utf8_lossy(&output.stdout);
     let policy = policy.trim();
     if matches!(policy, "Restricted" | "AllSigned") {
-        eprintln!(
-            "\nWindows PowerShell's execution policy is {policy}, so it will not run the profile hood wrote.\n\
-             Allow it with `Set-ExecutionPolicy -Scope CurrentUser RemoteSigned`."
+        say(
+            Mark::Warn,
+            &format!(
+                "Windows PowerShell's execution policy is {policy}, so it will not run the profile hood wrote.\n   \
+                 Allow it with `Set-ExecutionPolicy -Scope CurrentUser RemoteSigned`."
+            ),
         );
     }
 }
@@ -403,11 +407,18 @@ pub fn uninstall_for_user(user: &OsStr, tool: Option<Tool>) -> Result<()> {
 }
 
 fn print_uninstall_report(report: &UninstallReport) {
-    eprintln!("Hood wrappers removed: {}", report.removed_shims);
+    let removed = match report.removed_shims {
+        0 => "no wrappers to remove".to_owned(),
+        1 => "removed 1 wrapper".to_owned(),
+        n => format!("removed {n} wrappers"),
+    };
+    let refresh = if report.removed_shims > 0 || !report.cleaned_files.is_empty() {
+        "; open a new terminal to finish"
+    } else {
+        ""
+    };
+    say(Mark::Done, &format!("{removed}{refresh}"));
     print_untouched(&report.untouched_files);
-    if report.removed_shims > 0 || !report.cleaned_files.is_empty() {
-        eprintln!("Start a new shell to refresh command lookup.");
-    }
 }
 
 fn remove_wrapper(layout: &Layout, tool: Tool) -> Result<()> {
@@ -427,10 +438,12 @@ fn remove_wrapper(layout: &Layout, tool: Tool) -> Result<()> {
 fn print_remove_wrapper(tool: Tool, removed: bool) {
     let name = tool.name();
     if removed {
-        eprintln!("Removed Hood wrapper for {name}.");
-        eprintln!("Start a new shell to refresh command lookup.");
+        say(
+            Mark::Done,
+            &format!("{name} is no longer wrapped; open a new terminal to finish"),
+        );
     } else {
-        eprintln!("No Hood wrapper for {name}.");
+        say(Mark::Done, &format!("{name} was not wrapped"));
     }
 }
 

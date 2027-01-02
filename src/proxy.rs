@@ -1193,7 +1193,9 @@ impl Proxy {
         }
         tracing::debug!(url = %ShownUrl(&scan_url), "holding download; keeping client alive");
         if is_git {
-            crate::output::emit_holding(scan_url.strip_suffix(GIT_FETCH).unwrap_or(&scan_url));
+            crate::output::receipt::emit_holding(
+                scan_url.strip_suffix(GIT_FETCH).unwrap_or(&scan_url),
+            );
         }
         let (tx, mut rx) = tokio::sync::mpsc::channel(1);
         tokio::spawn(async move {

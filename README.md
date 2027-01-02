@@ -78,6 +78,15 @@ Hood queries [Atomdrift OpenHash](https://sha256.is/) by public package or SHA-2
 
 Set `HOOD_LOCAL=1` to skip OpenHash entirely.
 
+When a command you type downloads anything, Hood says in one line that it was checked:
+
+```
+ ✓ hood[express] · scanned clean in 2.3s
+ ✓ hood[npm] · 212 downloads · all clean in 1.8s
+```
+
+Commands run by scripts and other tools print only what Hood blocks or flags. Set `HOOD_QUIET=1` to drop the line everywhere.
+
 ## Missing Integrations
 
 Tools we'd like to integrate with but still haven't found the ideal UX for are:

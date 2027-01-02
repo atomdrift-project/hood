@@ -76,6 +76,21 @@ impl Program {
         }
     }
 
+    /// What a person calls it: a tool's name, or a command's without its
+    /// directory.
+    #[must_use]
+    pub fn name(&self) -> Cow<'_, str> {
+        match self {
+            Self::Tool(tool) => Cow::Borrowed(tool.name()),
+            Self::Command(path) => {
+                let path = path.as_path();
+                path.file_name()
+                    .unwrap_or(path.as_os_str())
+                    .to_string_lossy()
+            }
+        }
+    }
+
     pub(super) const fn trust_profile(&self) -> TrustProfile {
         match self {
             Self::Tool(tool) => tool.trust_profile(),

@@ -3,7 +3,7 @@
 
 use std::collections::BTreeSet;
 use std::ffi::OsString;
-use std::io::{Read, Write};
+use std::io::{IsTerminal as _, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -12,9 +12,10 @@ use anyhow::{Context, Result};
 use clap::{CommandFactory, FromArgMatches, Parser, Subcommand, ValueEnum};
 use futures_util::{Stream, StreamExt as _};
 use hood::go_bridge::GoBridge;
+use hood::output::notice::{LogFormat, Mark, say, speak_beside};
 use hood::proxy::{Config, Proxy};
 use hood::scanner::{
-    Anticipated, AtomScanner, Disclosure, ScanPolicy, ScanRequest, ScanStats, Scanner, Verdict,
+    Anticipated, AtomScanner, Disclosure, ScanPolicy, ScanRequest, Scanner, Verdict,
 };
 use hood::tools::{
     Dispatch, PreparedChildEnv, Program, Tool, brew, dispatch, prepare_child_env,
@@ -258,7 +259,7 @@ fn hood_main() -> u8 {
     let argv: Vec<OsString> = std::env::args_os().collect();
     #[cfg(unix)]
     if let Some(error) = exec_local_git(&argv) {
-        eprintln!("hood: run git: {error}");
+        say(Mark::Fail, &format!("run git: {error}"));
         return EX_SOFTWARE;
     }
     let cli = Cli::command()
@@ -288,7 +289,7 @@ fn hood_main() -> u8 {
     {
         Ok(rt) => rt,
         Err(e) => {
-            eprintln!("hood: failed to start tokio runtime: {e:#}");
+            say(Mark::Fail, &format!("failed to start tokio runtime: {e:#}"));
             return EX_SOFTWARE;
         }
     };
@@ -296,7 +297,7 @@ fn hood_main() -> u8 {
     let code = match rt.block_on(run(cli.command, verbose)) {
         Ok(code) => u8::try_from(code).unwrap_or(1),
         Err(e) => {
-            eprintln!("hood: {e:#}");
+            say(Mark::Fail, &format!("{e:#}"));
             EX_SOFTWARE
         }
     };
@@ -372,6 +373,7 @@ async fn run(command: Command, verbose: bool) -> Result<i32> {
         Action::Check { origin } => return check_script(origin).await,
         Action::Scan(args) => return scan_files(args, verbose).await,
     };
+    speak_beside(&program.name());
     let shim_dir = hood::install::shim_dir().ok();
     let shim_dir = shim_dir.as_deref();
     let invocation = format_invocation(&program, &initial_args);
@@ -387,8 +389,7 @@ async fn run(command: Command, verbose: bool) -> Result<i32> {
             return run_tool(&program, child_args, None, shim_dir).await;
         }
         Dispatch::Unscanned(child_args, reason) => {
-            let name = program.tool().map_or("this command", Tool::name);
-            eprintln!("hood: {name} downloads are not scanned: {reason}");
+            warn_unscanned(&program, reason);
             return run_tool(&program, child_args, None, shim_dir).await;
         }
         Dispatch::Intercept(child_args) => child_args,
@@ -454,8 +455,10 @@ async fn run(command: Command, verbose: bool) -> Result<i32> {
         run_tool(&program, child_args, Some(&proxy_setup.env), shim_dir).await?
     };
     proxy_setup.handle.stop().await;
-    if let Some(stats) = &proxy_setup.stats {
-        hood::output::emit_scan_summary(stats.snapshot());
+    // Interrupted, the user has moved on. Git's own failures exit 128.
+    if exit_code <= EX_SIGNALLED {
+        let summary = proxy_setup.scanner.stats().snapshot();
+        hood::output::receipt::emit(&summary, "tap file", verbose);
     }
     Ok(exit_code)
 }
@@ -465,7 +468,6 @@ struct ProxySetup {
     handle: hood::proxy::Handle,
     env: PreparedChildEnv,
     scanner: Arc<AtomScanner>,
-    stats: Option<Arc<ScanStats>>,
 }
 
 /// Build the scanner, construct the proxy, spawn it, and prepare the child
@@ -478,8 +480,7 @@ async fn setup_proxy(
     tool: Option<Tool>,
     show_passes: bool,
 ) -> Result<ProxySetup> {
-    let stats = show_passes.then(|| Arc::new(ScanStats::default()));
-    let scanner = build_scanner(policy, Some(invocation), stats.clone()).await?;
+    let scanner = build_scanner(policy, Some(invocation), show_passes).await?;
     let config = Config::default()
         .with_scan_limit(scan_limit)?
         // Zig cannot trust hood's CA on any platform; see `Tool::Zig`.
@@ -508,7 +509,6 @@ async fn setup_proxy(
         handle,
         env,
         scanner,
-        stats,
     })
 }
 
@@ -517,11 +517,11 @@ async fn setup_proxy(
 async fn build_scanner(
     policy: ScanPolicy,
     invocation: Option<String>,
-    stats: Option<Arc<ScanStats>>,
+    show_passes: bool,
 ) -> Result<AtomScanner> {
     tokio::task::spawn_blocking(move || {
         hood::scanner::prepare();
-        AtomScanner::new(policy, invocation, stats)
+        AtomScanner::new(policy, invocation, show_passes)
     })
     .await
     .context("build scanner task")
@@ -596,7 +596,11 @@ async fn run_brew(
         return Ok(code);
     }
     if !fetches_taps {
-        eprintln!("hood: brew also fetched with git; only its taps are scanned");
+        proxy.scanner.stats().record_unscanned("git");
+        say(
+            Mark::Warn,
+            "brew also fetched with git; only its taps are scanned",
+        );
     }
     Ok(check_taps(&binary, &proxy.scanner).await?.unwrap_or(code))
 }
@@ -610,7 +614,10 @@ async fn check_taps(brew: &Path, scanner: &AtomScanner) -> Result<Option<i32>> {
     for tap in brew::third_party_taps(brew).await? {
         match brew::files(&tap) {
             Ok(found) => files.extend(found.into_iter().map(|file| (tap.name.clone(), file))),
-            Err(error) => hood::output::emit_unchecked(&tap.path, &error.to_string()),
+            Err(error) => {
+                scanner.stats().record_unscanned(&tap.name);
+                hood::output::emit_unchecked(&tap.path, &error.to_string());
+            }
         }
     }
     tracing::debug!(files = files.len(), "checking Homebrew taps");
@@ -618,7 +625,10 @@ async fn check_taps(brew: &Path, scanner: &AtomScanner) -> Result<Option<i32>> {
         return Ok(Some(EX_SIGNALLED + 2));
     };
     for tap in &blocked {
-        eprintln!("hood: Homebrew tap {tap} holds a blocked file; to remove it: brew untap {tap}");
+        say(
+            Mark::Fail,
+            &format!("Homebrew tap {tap} holds a blocked file; to remove it: brew untap {tap}"),
+        );
     }
     Ok((!blocked.is_empty()).then(|| i32::from(EX_BLOCKED)))
 }
@@ -653,6 +663,15 @@ async fn blocked_among(
     }
 }
 
+/// Say that nothing `program` downloads is scanned, and why.
+fn warn_unscanned(program: &Program, reason: &str) {
+    let name = program.tool().map_or("this command", Tool::name);
+    say(
+        Mark::Warn,
+        &format!("{name} downloads are not scanned: {reason}"),
+    );
+}
+
 /// Run a tool whose downloads hood cannot inspect, for the `reason` given. What
 /// Terraform or `OpenTofu` installs is judged afterwards, whether or not the
 /// command succeeded; see [`terraform`].
@@ -669,7 +688,7 @@ async fn run_unproxied(
     };
     let name = program.tool().map_or("this command", Tool::name);
     let Some(data) = data else {
-        eprintln!("hood: {name} downloads are not scanned: {reason}");
+        warn_unscanned(program, reason);
         return run_tool(program, args, None, shim_dir).await;
     };
     tracing::debug!(reason, "scanning what {name} installs, not its downloads");
@@ -679,19 +698,27 @@ async fn run_unproxied(
     if files.is_empty() {
         return Ok(code);
     }
-    eprintln!("hood: scanning what was installed in {}", data.display());
-    let passes = verbose.then(|| Arc::new(ScanStats::default()));
-    let scanner = build_scanner(resolve_policy(), None, passes).await?;
+    say(
+        Mark::Busy,
+        &format!("scanning what was installed in {}", data.display()),
+    );
+    let scanner = build_scanner(resolve_policy(), None, verbose).await?;
     let (why, status) = match blocked_among(files, &scanner).await {
-        Some(blocked) if blocked.is_empty() => return Ok(code),
+        Some(blocked) if blocked.is_empty() => {
+            hood::output::receipt::emit(&scanner.stats().snapshot(), "file", verbose);
+            return Ok(code);
+        }
         Some(_) => ("a file in them is blocked", i32::from(EX_BLOCKED)),
         None => ("their scan was interrupted", EX_SIGNALLED + 2),
     };
     terraform::remove(&data)
         .with_context(|| format!("{why}, but {} could not be emptied", data.display()))?;
-    eprintln!(
-        "hood: removed the providers and modules in {}: {why}",
-        data.display()
+    say(
+        Mark::Fail,
+        &format!(
+            "removed the providers and modules in {}: {why}",
+            data.display()
+        ),
     );
     Ok(status)
 }
@@ -718,7 +745,7 @@ async fn check_script(origin: ScriptOrigin) -> Result<i32> {
         return Ok(0);
     }
     let name = origin.name();
-    let scanner = build_scanner(resolve_policy(), Some(String::new()), None).await?;
+    let scanner = build_scanner(resolve_policy(), Some(String::new()), false).await?;
     let verdict = if body.len() as u64 > SCRIPT_LIMIT {
         scanner.scan_limit(name, SCRIPT_LIMIT, None)
     } else {
@@ -781,8 +808,7 @@ async fn scan_files(args: ScanArgs, verbose: bool) -> Result<i32> {
         return Ok(0);
     }
     let total = files.len();
-    let passes = verbose.then(|| Arc::new(ScanStats::default()));
-    let scanner = build_scanner(resolve_policy(), None, passes).await?;
+    let scanner = build_scanner(resolve_policy(), None, verbose).await?;
     let verdicts = futures_util::stream::iter(files)
         .map(|file| {
             let scanner = &scanner;
@@ -819,7 +845,7 @@ async fn tally(
                 None => break,
             },
             () = &mut out_of_time => {
-                eprintln!("hood: out of time");
+                say(Mark::Warn, "out of time");
                 break;
             }
         }
@@ -1072,12 +1098,15 @@ fn update_rules() -> i32 {
         scan::rules::refresh(&scan::rules::Source::ALL, None, false, false).failures()
     {
         if source.optional() {
-            eprintln!(
-                "hood: {} update failed (non-fatal): {error:#}",
-                source.name()
+            say(
+                Mark::Warn,
+                &format!("{} update failed (non-fatal): {error:#}", source.name()),
             );
         } else {
-            eprintln!("hood: updating {} failed: {error:#}", source.name());
+            say(
+                Mark::Fail,
+                &format!("updating {} failed: {error:#}", source.name()),
+            );
             code = i32::from(EX_SOFTWARE);
         }
     }
@@ -1130,7 +1159,10 @@ fn verbose_from_env() -> bool {
     match std::env::var_os("HOOD_VERBOSE") {
         Some(value) if value == "1" => true,
         Some(value) if value != "0" => {
-            eprintln!("hood: invalid HOOD_VERBOSE value ignored (expected 0 or 1)");
+            say(
+                Mark::Warn,
+                "invalid HOOD_VERBOSE value ignored (expected 0 or 1)",
+            );
             false
         }
         _ => false,
@@ -1164,7 +1196,8 @@ fn init_logging(verbose: bool) {
         tracing_subscriber::fmt()
             .with_env_filter(filter)
             .with_writer(std::io::stderr)
-            .without_time()
+            .with_ansi(std::io::stderr().is_terminal())
+            .event_format(LogFormat { targets: verbose })
             .try_init(),
     );
 }

@@ -290,7 +290,7 @@ dependencies = [
 [[package]]
 name = "atomdrift-drift"
 version = "0.1.0"
-source = "git+https://github.com/atomdrift-project/scan.git#22617cc8331f255c7c022bc021cdac0d90cf0c76"
+source = "git+https://github.com/atomdrift-project/scan.git#e92b6a42df636ce28b4efa8c5cc80bd4c0ad751d"
 dependencies = [
  "anyhow",
  "ar",
@@ -314,7 +314,7 @@ dependencies = [
 [[package]]
 name = "atomdrift-scan"
 version = "3.5.0"
-source = "git+https://github.com/atomdrift-project/scan.git#22617cc8331f255c7c022bc021cdac0d90cf0c76"
+source = "git+https://github.com/atomdrift-project/scan.git#e92b6a42df636ce28b4efa8c5cc80bd4c0ad751d"
 dependencies = [
  "anyhow",
  "atomdrift-drift",

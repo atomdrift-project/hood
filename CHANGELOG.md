@@ -10,12 +10,16 @@ All notable changes to hood. Versions follow [semantic versioning](https://semve
 - Git dependencies fetched over HTTPS are now unpacked and scanned, not waved through as an opaque pack.
 - Third-party Homebrew taps are now scanned before `brew` runs their Ruby, and again whenever an update changes them.
 - Older `terraform` builds on macOS and Windows now have installed providers and modules scanned, and removed if blocked.
+- `hood install --user root` now makes its own root-owned copy of hood, instead of demanding you already have one.
+- Code embedded in YAML is now analyzed as code, including ConfigMaps, Tekton steps, inline Lambdas, and Nuclei templates.
 
 ### Fixes
 
 - `brew` auto-updates again under hood, which had been switching that off by accident.
 - PowerShell in packages is now recognized under any filename, and `-EncodedCommand` is decoded however it is abbreviated or capitalized.
-- JARs inside encrypted or nested archives are now judged together with their contents, not as strangers.
+- Tarballs split into several compressed streams are now read to the end; everything after the first used to go unscanned.
+- Compressing a lone file no longer softens its verdict; gzip is not an alibi.
+- Resembling well-known software no longer earns leniency on hostile findings; only a verified signature does.
 - The analysis cache now stays under its size cap; eviction used to lose the race, once by a full terabyte.
 
 ## 1.4.0 (2026-12-29)

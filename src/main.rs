@@ -190,7 +190,7 @@ struct ScanArgs {
 enum RulesAction {
     /// Bring every rule source up to date now.
     Update,
-    /// List the rules installed on this computer; `*` marks the traits in use.
+    /// Show how many rules are in use, and how recent they are.
     List,
     /// Show which rules hood checks downloads with (as `hood version`).
     Version,
@@ -366,9 +366,7 @@ async fn run(command: Command, verbose: bool) -> Result<i32> {
             return Ok(tokio::task::spawn_blocking(update_rules).await?);
         }
         Action::ListRules => {
-            hood::scanner::select_rules();
-            println!("{}", scan::rules::list().trim_end());
-            return Ok(0);
+            return list_rules().await;
         }
         Action::Check { origin } => return check_script(origin).await,
         Action::Scan(args) => return scan_files(args, verbose).await,
@@ -765,6 +763,22 @@ async fn check_script(origin: ScriptOrigin) -> Result<i32> {
         Verdict::Allow => 0,
         Verdict::Block(_) => i32::from(EX_BLOCKED),
     })
+}
+
+/// `hood rules list`: atomscan's table, under hood's name.
+async fn list_rules() -> Result<i32> {
+    hood::scanner::select_rules();
+    scan::traits_repo::prepare_runtime_env();
+    // Loads the rule engines to count them: off the async runtime.
+    tokio::task::spawn_blocking(|| {
+        scan::settings::configure(scan::settings::Settings {
+            theme: Some(scan::output::detect_theme()),
+            ..scan::settings::Settings::default()
+        })?;
+        scan::rules::print_list(concat!("Atomdrift Hood v", env!("CARGO_PKG_VERSION")))?;
+        Ok(0)
+    })
+    .await?
 }
 
 /// `hood version`: hood's version, and the rules a check would use right now, as

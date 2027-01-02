@@ -239,11 +239,14 @@ pub(super) fn install(force: bool, tool: Option<Tool>) -> Result<()> {
     let pruned = apt_hook::prune_root_copy();
     let report = report?;
     pruned?;
-    print_install_report(&layout, &report);
-    let hood = shell_path(&exe);
-    eprintln!("  Remove one: {hood} uninstall --user root --command {first}");
-    eprintln!("  Remove all: {hood} uninstall --user root");
-    eprintln!("  Run {first} directly: {}", real.display());
+    let remove = format!("{} uninstall --user root", shell_path(&exe));
+    let hints = [
+        ("Bypass once", format!("HOOD_BYPASS=3 {first} …")),
+        ("or use exact path", format!("{} …", shell_path(real))),
+        ("Remove one wrapper", format!("{remove} --command {first}")),
+        ("Remove all wrappers", remove),
+    ];
+    print_install_report(&layout, &report, &hints);
     Ok(())
 }
 
@@ -398,24 +401,22 @@ pub(super) fn uninstall(home: &Path, tool: Option<Tool>) -> Result<()> {
     Ok(())
 }
 
-pub(super) fn recommend() {
+/// How to cover root's shells as well, if this system has a package manager
+/// that only root runs and we are not root already.
+pub(super) fn setup_command() -> Option<String> {
     let tools = candidates();
     if tools.is_empty() || accounts::euid() == 0 {
-        return;
+        return None;
     }
     let dirs = system_dirs();
     if !tools
         .iter()
         .any(|tool| system_binary(&dirs, tool.name()).is_some())
     {
-        return;
+        return None;
     }
-    if let Ok(exe) = std::env::current_exe() {
-        eprintln!(
-            "Root shells: {}",
-            elevation_hint(&exe, &["install", "--user", "root"])
-        );
-    }
+    let exe = std::env::current_exe().ok()?;
+    Some(elevation_hint(&exe, &["install", "--user", "root"]))
 }
 
 fn elevation_hint(exe: &Path, args: &[&str]) -> String {
@@ -442,7 +443,7 @@ fn format_elevation_hint(command: &str, helper: Option<&Path>, has_pfexec: bool)
     )
 }
 
-fn shell_path(path: &Path) -> String {
+pub(super) fn shell_path(path: &Path) -> String {
     let text = path.to_string_lossy();
     if text
         .bytes()

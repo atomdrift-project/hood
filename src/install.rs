@@ -26,7 +26,8 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
 
-use crate::tools::{Tool, resolve_binary_in_path};
+use crate::output::setup::{NextStep, emit_installed};
+use crate::tools::{Tool, resolve_binary_in_path, resolve_real_binary};
 
 #[cfg(unix)]
 mod accounts;
@@ -150,17 +151,37 @@ pub fn install_wrappers(force: bool, tool: Option<Tool>) -> Result<()> {
         &search_path,
         tool.as_ref().map_or(Tool::SHIMMABLE, std::slice::from_ref),
     )?;
-    print_install_report(&layout, &report);
+    let mut hints = Vec::new();
     if let Some(name) = report.installed.first() {
-        eprintln!("  Remove one: hood uninstall --command {name}");
-        eprintln!("  Remove all: hood uninstall");
-        #[cfg(unix)]
-        eprintln!("  Another account (as root): hood uninstall --user USER [--command NAME]");
+        hints.push((
+            "Bypass once",
+            if cfg!(windows) {
+                format!("$env:HOOD_BYPASS=3; {name} …; $env:HOOD_BYPASS=$null")
+            } else {
+                format!("HOOD_BYPASS=3 {name} …")
+            },
+        ));
+        if let Some(real) = resolve_real_binary(name, Some(&layout.shim_dir)) {
+            #[cfg(unix)]
+            let real = root::shell_path(&real);
+            #[cfg(not(unix))]
+            let real = format!("& {}", powershell_quote(&real.to_string_lossy()));
+            hints.push(("or use exact path", format!("{real} …")));
+        }
+        hints.push((
+            "Remove one wrapper",
+            format!("hood uninstall --command {name}"),
+        ));
+        hints.push(("Remove all wrappers", "hood uninstall".to_owned()));
     }
     #[cfg(unix)]
     if tool.is_none() {
+        hints.extend(root::setup_command().map(|command| ("Protect root", command)));
+    }
+    print_install_report(&layout, &report, &hints);
+    #[cfg(unix)]
+    if tool.is_none() {
         crate::apt_hook::offer();
-        root::recommend();
     }
     Ok(())
 }
@@ -295,30 +316,23 @@ fn print_untouched(untouched: &[(PathBuf, &str)]) {
     }
 }
 
-fn print_install_report(layout: &Layout, report: &InstallReport) {
-    if report.installed.is_empty() {
-        eprintln!("No supported tools found on PATH.");
-    } else {
-        let scope = if layout.root { "root" } else { "your account" };
-        eprintln!("Hood wrappers for {scope}: {}", report.installed.join(", "));
-    }
-    print_untouched(&report.untouched_files);
-    if report.touched_files.is_empty() {
-        eprintln!(
-            "\nNo shell rc file was updated. Add this line to your shell rc manually:\n  export PATH={}:\"$PATH\"",
+fn print_install_report(layout: &Layout, report: &InstallReport, hints: &[(&str, String)]) {
+    let next = if report.touched_files.is_empty() {
+        NextStep::AddLine(format!(
+            "export PATH={}:\"$PATH\"",
             posix_quote(&layout.shim_dir.to_string_lossy())
-        );
+        ))
     } else if cfg!(windows) {
-        eprintln!("Restart PowerShell to activate.");
-        #[cfg(windows)]
-        warn_if_profiles_blocked();
+        NextStep::Open("a new PowerShell window")
+    } else if layout.root {
+        NextStep::Open("a new root shell")
     } else {
-        let shell = if layout.root {
-            "a new root shell"
-        } else {
-            "a new shell"
-        };
-        eprintln!("Start {shell} to activate.");
+        NextStep::Open("a new terminal")
+    };
+    emit_installed(report, &next, hints);
+    #[cfg(windows)]
+    if !report.touched_files.is_empty() {
+        warn_if_profiles_blocked();
     }
 }
 

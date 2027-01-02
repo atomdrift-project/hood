@@ -49,8 +49,11 @@ async fn ips_installs_package_through_hood() -> Result<()> {
     let addr = socket.local_addr()?;
     let port = addr.port().to_string();
     drop(socket);
+    // The depot resolves a relative -d against its pkg_root, which is /, not
+    // against its working directory, and creates an empty repository there.
     let _depot = Command::new("/usr/lib/pkg.depotd")
-        .args(["-a", "127.0.0.1", "-p", &port, "-d", "repo"])
+        .args(["-a", "127.0.0.1", "-p", &port, "-d"])
+        .arg(work.join("repo"))
         .env("PKGDEPOT_CONTROLLER", "1")
         .current_dir(&work)
         .kill_on_drop(true)

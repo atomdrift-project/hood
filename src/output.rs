@@ -17,6 +17,8 @@ use scan::output::Theme;
 
 use crate::scanner::ScanPolicy;
 
+pub(crate) mod setup;
+
 /// Truecolor RGB triple.
 #[derive(Debug, Clone, Copy)]
 struct Rgb(u8, u8, u8);
@@ -27,6 +29,7 @@ struct Rgb(u8, u8, u8);
 struct Palette {
     hostile: Rgb,
     suspicious: Rgb,
+    benign: Rgb,
     chrome: Rgb,
     dim: Rgb,
     text: Rgb,
@@ -38,6 +41,7 @@ impl Palette {
         Self {
             hostile: Rgb(255, 70, 70),
             suspicious: Rgb(255, 175, 55),
+            benign: Rgb(76, 172, 145),
             chrome: Rgb(70, 70, 70),
             dim: Rgb(120, 120, 120),
             text: Rgb(230, 230, 230),
@@ -48,6 +52,7 @@ impl Palette {
         Self {
             hostile: Rgb(200, 30, 30),
             suspicious: Rgb(180, 120, 0),
+            benign: Rgb(32, 121, 99),
             chrome: Rgb(190, 190, 190),
             dim: Rgb(140, 140, 140),
             text: Rgb(30, 30, 30),

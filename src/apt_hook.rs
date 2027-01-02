@@ -19,6 +19,8 @@ use std::process::Command;
 
 use anyhow::{Context, Result, bail};
 
+use crate::output::setup::emit_hint;
+
 /// What apt runs; see the file.
 const HOOK: &str = include_str!("apt-hook.sh");
 
@@ -161,7 +163,7 @@ pub(crate) fn offer() {
     let paths = Paths::under(Path::new("/"));
     let active = paths.conf.exists();
     let wanted = if active {
-        eprintln!("  Remove APT check: hood uninstall --apt");
+        emit_hint("Unprotect APT", "hood uninstall --apt");
         let current =
             std::env::current_exe().and_then(|hood_bin| same_bytes(&hood_bin, &paths.hood()));
         if current.unwrap_or(false) {
@@ -173,7 +175,7 @@ pub(crate) fn offer() {
         std::io::stdin().is_terminal() && std::io::stderr().is_terminal() && ask()
     };
     if !wanted {
-        eprintln!("APT, including unattended installs: hood install --apt");
+        emit_hint("Protect APT", "hood install --apt");
     } else if let Err(error) = install() {
         eprintln!("hood: {error:#}\nTo try again: hood install --apt");
     }

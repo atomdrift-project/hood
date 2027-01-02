@@ -1253,8 +1253,16 @@ jobs:
           # LoongArch64 is an edge/server target rather than a constrained MCU
           # target. Its Rust and Cross support are Tier 2 and QEMU-capable; use
           # musl so the artifact has no glibc 2.36 floor.
+          #
+          # `profile` pins thin LTO here and on powerpc64le. Under fat LTO
+          # with one codegen unit, LLVM aborts on both with "Cannot select:
+          # i64 = sign_extend (v4i32 add)" in libbz2_rs_sys's compress_block
+          # (release run 53245537978, which shipped v1.5.0 without either).
+          # Thin LTO builds the same commit. Drop the pin once a release-lto
+          # dispatch of these targets builds again.
           - target: loongarch64-unknown-linux-musl
             emulated_smoke: true
+            profile: release
 
           # Back after the tree-sitter endian.h fix (see the [patch.crates-io]
           # note in Cargo.toml). This is the cheapest verification we have that
@@ -1273,7 +1281,9 @@ jobs:
 
           - target: riscv64gc-unknown-linux-gnu
 
+          # Thin LTO for the reason given at loongarch64 above.
           - target: powerpc64le-unknown-linux-gnu
+            profile: release
 
 
     steps:
@@ -1323,7 +1333,7 @@ jobs:
       - name: Build
         env:
           TARGET: ${{ matrix.target }}
-          PROFILE: ${{ inputs.profile }}
+          PROFILE: ${{ matrix.profile || inputs.profile }}
           CXXFLAGS_s390x_unknown_linux_gnu: "-include cstddef"
           CXXFLAGS_powerpc64le_unknown_linux_gnu: "-include cstddef"
           CFLAGS_x86_64_unknown_illumos: "-D__EXTENSIONS__"
@@ -1332,7 +1342,7 @@ jobs:
       - name: Inspect
         env:
           TARGET: ${{ matrix.target }}
-          PROFILE: ${{ inputs.profile }}
+          PROFILE: ${{ matrix.profile || inputs.profile }}
         run: file "target/$TARGET/$PROFILE/hood"
 
       # A static musl binary runs on the runner as-is, so this is a real smoke
@@ -1342,7 +1352,7 @@ jobs:
         if: matrix.smoke
         env:
           TARGET: ${{ matrix.target }}
-          PROFILE: ${{ inputs.profile }}
+          PROFILE: ${{ matrix.profile || inputs.profile }}
         run: |
           set -x
           "./target/$TARGET/$PROFILE/hood" --version
@@ -1355,7 +1365,7 @@ jobs:
         if: matrix.emulated_smoke
         env:
           TARGET: ${{ matrix.target }}
-          PROFILE: ${{ inputs.profile }}
+          PROFILE: ${{ matrix.profile || inputs.profile }}
           # Keep these identical to the Build step. Cargo fingerprints build
           # script environment, so omitting them makes `cross run` rebuild
           # unrar_sys and lose the target-specific <cstddef> workaround.
@@ -1369,7 +1379,7 @@ jobs:
       - name: Package
         env:
           TARGET: ${{ matrix.target }}
-          PROFILE: ${{ inputs.profile }}
+          PROFILE: ${{ matrix.profile || inputs.profile }}
         run: tar -czf "hood-$TARGET.tar.gz" -C "target/$TARGET/$PROFILE" hood
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
